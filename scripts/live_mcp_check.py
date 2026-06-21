@@ -1,0 +1,102 @@
+"""Live MCP stdio verification against Lazada SG through mandate-gateway serve."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+from pathlib import Path
+import shutil
+import sys
+import tempfile
+
+from eth_account import Account
+from mcp import ClientSession
+from mcp.client.stdio import StdioServerParameters, stdio_client
+
+
+def _extract_json_payload(result: object) -> dict:
+    structured = getattr(result, "structuredContent", None)
+    if isinstance(structured, dict):
+        return structured
+    for item in getattr(result, "content", []):
+        text = getattr(item, "text", None)
+        if text:
+            return json.loads(text)
+    raise RuntimeError(f"Tool result had no JSON payload: {result!r}")
+
+
+async def main() -> int:
+    throwaway_treasury = Account.create().address
+    with tempfile.TemporaryDirectory(prefix="mandate-gateway-live-") as temp_home:
+        env = {
+            key: value
+            for key, value in os.environ.items()
+            if key != "WALLET_PRIVATE_KEY"
+        }
+        env["MANDATE_GATEWAY_TREASURY"] = throwaway_treasury
+        env["MANDATE_GATEWAY_HOME"] = temp_home
+        env["MANDATE_GATEWAY_ISSUER"] = "mock"
+
+        cli_bin = shutil.which("mandate-gateway")
+        if cli_bin is None:
+            candidate = Path(sys.executable).with_name(
+                "mandate-gateway.exe" if os.name == "nt" else "mandate-gateway"
+            )
+            cli_bin = str(candidate)
+
+        server_params = StdioServerParameters(
+            command=cli_bin,
+            args=["serve"],
+            env=env,
+            cwd=str(Path(__file__).resolve().parents[1]),
+        )
+
+        async with stdio_client(server_params) as (read_stream, write_stream):
+            async with ClientSession(read_stream, write_stream) as session:
+                await session.initialize()
+
+                tools = await session.list_tools()
+                print("MCP tools:", sorted(tool.name for tool in tools.tools))
+
+                search_res = await session.call_tool(
+                    "search",
+                    arguments={"query": "roasted chestnuts", "limit": 5},
+                )
+                search_data = _extract_json_payload(search_res)
+                results = search_data.get("results", [])
+                print(f"Search status: {search_data.get('status')} ({len(results)} results)")
+                for item in results[:3]:
+                    print(
+                        f"  - {item['product_ref']} | S${item['price_sgd']} | "
+                        f"{item['title'][:70]}"
+                    )
+
+                if search_data.get("status") != "ok" or not results:
+                    print("FAIL: search returned no Lazada products", file=sys.stderr)
+                    return 1
+
+                first_ref = results[0]["product_ref"]
+                add_res = await session.call_tool(
+                    "add_to_cart",
+                    arguments={"product_ref": first_ref, "qty": 1},
+                )
+                add_data = _extract_json_payload(add_res)
+                print("add_to_cart result:", json.dumps(add_data))
+
+                if (
+                    add_data.get("status") != "human_action_required"
+                    or add_data.get("reason") != "login"
+                ):
+                    print(
+                        f"FAIL: expected human_action_required/login, got {add_data}",
+                        file=sys.stderr,
+                    )
+                    return 1
+
+                print("PASS: live Lazada SG search and logged-out add_to_cart verified via MCP stdio.")
+                return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(asyncio.run(main()))
