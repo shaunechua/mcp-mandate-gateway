@@ -12,6 +12,7 @@ from typing import Any
 
 from eth_account import Account
 from eth_account.messages import encode_typed_data
+from eth_typing import ChecksumAddress
 from web3 import Web3
 
 from mandate_gateway.domain import Cents, MAX_CARD_CENTS, MIN_CARD_CENTS, MerchantId
@@ -63,7 +64,7 @@ class MandateRecord:
     state: MandateState
 
 
-def normalize_address(address: str) -> str:
+def normalize_address(address: str) -> ChecksumAddress:
     if not isinstance(address, str) or not Web3.is_address(address):
         raise ValueError(f"Invalid Ethereum address: {address!r}")
     return Web3.to_checksum_address(address)

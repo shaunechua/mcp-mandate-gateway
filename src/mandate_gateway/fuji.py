@@ -12,7 +12,7 @@ from typing import Any, Protocol
 from eth_account import Account
 from eth_account.messages import encode_typed_data
 from web3 import Web3
-from web3.types import TxParams
+from web3.types import TxParams, Wei
 
 from mandate_gateway.audit import AuditLog
 from mandate_gateway.domain import Cents, cents_to_xsgd_units, xsgd_units_to_cents
@@ -282,7 +282,7 @@ class FujiClient:
     ) -> str:
         sender_account = Account.from_key(sender_private_key)
         sender = normalize_address(sender_account.address)
-        gas_price = int(self._web3.eth.gas_price)
+        gas_price = Wei(int(self._web3.eth.gas_price))
 
         if self.avax_balance_wei(sender) == 0:
             self._require_gas_balance(sender, gas_price * 100_000)
