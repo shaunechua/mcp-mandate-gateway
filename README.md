@@ -88,7 +88,7 @@ Ask your MCP host agent to shop on Lazada SG. Example prompt:
 
 The server executes these steps:
 
-1. `search(query="roasted chestnuts", max_price_sgd=10)` queries Lazada SG in headed Edge and returns sanitized titles, SGD prices, and `product_ref` values such as `lazada:301150804:527232410`.
+1. `search(query="roasted chestnuts", max_price_sgd=10)` types the query into Lazada SG's search box in headed Edge, reads the results JSON the page loads itself, and returns sanitized titles, SGD prices, and `product_ref` values such as `lazada:301150804:527232410`. All browser steps pause, type, and scroll at a human pace, so each tool call takes a few seconds.
 2. `add_to_cart(product_ref=..., qty=1)` opens the product page and clicks **Add to Cart**. If you are logged out, the tool returns `human_action_required` with reason `login`. Sign in directly inside the open Edge window, then retry `add_to_cart`.
 3. `checkout(confirm_under_sgd=10)` verifies the mandate, checks Fuji for unreconciled payments, selects only agent-added items in the Lazada cart, and reads the grand total. When the policy check passes (whole-SGD card sizing between S$5 and S$30), the server mints one card, opens a fresh browser tab with `card_html`, and returns `ready_for_human_review`.
 4. Review the open Lazada checkout page and the card tab in Edge. Click **Place Order** yourself to complete the purchase.

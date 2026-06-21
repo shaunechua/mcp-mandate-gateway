@@ -45,7 +45,7 @@ class BrowserSession:
                 headless=False,
                 args=["--disable-blink-features=AutomationControlled"],
                 ignore_default_args=["--enable-automation"],
-                viewport={"width": 1280, "height": 900},
+                no_viewport=True,
             )
             context.on("close", lambda _ctx: self._handle_context_closed())
             self._context = context

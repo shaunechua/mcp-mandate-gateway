@@ -10,7 +10,8 @@ import re
 from typing import Any
 from urllib.parse import parse_qsl, urlsplit
 
-from playwright.async_api import Page
+from playwright.async_api import Page, Response
+from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 
 from mandate_gateway.domain import (
     AddResult,
@@ -23,6 +24,12 @@ from mandate_gateway.domain import (
     MerchantId,
     Product,
     ProductRef,
+)
+from mandate_gateway.merchants._interact import (
+    any_visible,
+    click_first_visible,
+    think,
+    type_like_user,
 )
 
 LAZADA_BASE_URL = "https://www.lazada.sg/"
@@ -47,6 +54,8 @@ _URL_SUBSTRING_CAPTCHA_MARKERS = (
     "_____tmd_____",
     "rgv587_flag",
 )
+
+_SEARCH_INPUT_SELECTOR = 'input#q, input[name="q"]'
 
 _LOGIN_SELECTORS = (
     'input[placeholder*="Phone or Email"]',
@@ -242,28 +251,50 @@ def _url_has_captcha_marker(url: str) -> bool:
     return False
 
 
-async def _any_visible(page: Page, selectors: Sequence[str]) -> bool:
-    for selector in selectors:
-        locator = page.locator(selector).first
-        try:
-            if await locator.is_visible():
-                return True
-        except Exception:
-            continue
-    return False
+def _is_search_results_response(response: Response) -> bool:
+    parts = urlsplit(response.url)
+    query = dict(parse_qsl(parts.query, keep_blank_values=True))
+    return (
+        parts.netloc == "www.lazada.sg"
+        and query.get("ajax") == "true"
+        and "q" in query
+        and not 300 <= response.status < 400
+    )
+
+
+def _captcha_action(step: str) -> HumanActionRequired:
+    return HumanActionRequired(
+        reason="captcha",
+        hint=f"Complete the Lazada security check in the browser window, then retry {step}.",
+    )
+
+
+def _login_action(step: str) -> HumanActionRequired:
+    return HumanActionRequired(
+        reason="login",
+        hint=f"Sign in to Lazada SG in the open browser window, then retry {step}.",
+    )
 
 
 async def _detect_captcha(page: Page, *, body_text: str = "") -> bool:
     if _url_has_captcha_marker(page.url) or _text_has_captcha_marker(body_text):
         return True
-    return await _any_visible(page, _CAPTCHA_SELECTORS)
+    return await any_visible(page, _CAPTCHA_SELECTORS)
 
 
 async def _detect_login_required(page: Page) -> bool:
     url = page.url.lower()
     if "member.lazada.sg/user/login" in url or "/user/login" in url:
         return True
-    return await _any_visible(page, _LOGIN_SELECTORS)
+    return await any_visible(page, _LOGIN_SELECTORS)
+
+
+async def _human_action(page: Page, step: str) -> HumanActionRequired | None:
+    if await _detect_captcha(page):
+        return _captcha_action(step)
+    if await _detect_login_required(page):
+        return _login_action(step)
+    return None
 
 
 async def _set_pdp_quantity(page: Page, qty: int) -> None:
@@ -275,7 +306,7 @@ async def _set_pdp_quantity(page: Page, qty: int) -> None:
             if await locator.is_visible():
                 is_editable = await locator.is_editable()
                 if is_editable:
-                    await locator.fill(str(qty))
+                    await type_like_user(locator, str(qty))
                     await locator.press("Enter")
                     return
         except Exception:
@@ -287,27 +318,12 @@ async def _set_pdp_quantity(page: Page, qty: int) -> None:
             if await locator.is_visible():
                 for _ in range(qty - 1):
                     await locator.click()
-                    await asyncio.sleep(0.15)
+                    await think(0.2, 0.6)
                 return
         except Exception:
             continue
 
     raise RuntimeError(f"Could not find Lazada quantity control to set qty={qty}")
-
-
-async def _click_first_visible(page: Page, selectors: Sequence[str], *, timeout_ms: int = 8000) -> bool:
-    deadline = asyncio.get_running_loop().time() + (timeout_ms / 1000)
-    while asyncio.get_running_loop().time() < deadline:
-        for selector in selectors:
-            locator = page.locator(selector).first
-            try:
-                if await locator.is_visible():
-                    await locator.click()
-                    return True
-            except Exception:
-                continue
-        await asyncio.sleep(0.25)
-    return False
 
 
 class LazadaMerchant:
@@ -324,49 +340,41 @@ class LazadaMerchant:
     ) -> list[Product]:
         if not page.url.startswith("https://www.lazada.sg"):
             await page.goto(LAZADA_BASE_URL, wait_until="domcontentloaded", timeout=30_000)
+            await think()
 
         if await _detect_captcha(page):
-            raise LazadaHumanActionError(
-                HumanActionRequired(
-                    reason="captcha",
-                    hint="Complete the Lazada security check in the browser window, then retry search.",
-                )
-            )
+            raise LazadaHumanActionError(_captcha_action("search"))
 
-        response = await page.evaluate(
-            """async (q) => {
-                const res = await fetch(`/catalog/?ajax=true&q=${encodeURIComponent(q)}`, {
-                    credentials: "include",
-                    headers: { "Accept": "application/json, text/plain, */*" }
-                });
-                const text = await res.text();
-                return { status: res.status, url: res.url, text };
-            }""",
-            query,
-        )
+        search_box = page.locator(_SEARCH_INPUT_SELECTOR).first
+        try:
+            await search_box.wait_for(state="visible", timeout=10_000)
+        except PlaywrightTimeoutError as exc:
+            if await _detect_captcha(page):
+                raise LazadaHumanActionError(_captcha_action("search")) from exc
+            raise RuntimeError("Could not find the Lazada search box") from exc
 
-        body_text = str(response.get("text") or "")
-        resp_url = str(response.get("url") or "")
-        if _url_has_captcha_marker(resp_url):
-            raise LazadaHumanActionError(
-                HumanActionRequired(
-                    reason="captcha",
-                    hint="Complete the Lazada security check in the browser window, then retry search.",
-                )
-            )
+        await type_like_user(search_box, query)
+        await think(0.3, 1.0)
+        try:
+            async with page.expect_response(_is_search_results_response, timeout=20_000) as response_info:
+                await search_box.press("Enter")
+            response = await response_info.value
+        except PlaywrightTimeoutError as exc:
+            if await _detect_captcha(page):
+                raise LazadaHumanActionError(_captcha_action("search")) from exc
+            raise RuntimeError("Lazada search results did not load") from exc
+
+        body_text = await response.text()
+        if _url_has_captcha_marker(response.url):
+            raise LazadaHumanActionError(_captcha_action("search"))
 
         try:
             payload = json.loads(body_text)
         except json.JSONDecodeError as exc:
             if _text_has_captcha_marker(body_text):
-                raise LazadaHumanActionError(
-                    HumanActionRequired(
-                        reason="captcha",
-                        hint="Complete the Lazada security check in the browser window, then retry search.",
-                    )
-                ) from exc
+                raise LazadaHumanActionError(_captcha_action("search")) from exc
             raise RuntimeError(
-                f"Lazada catalog endpoint returned non-JSON (HTTP {response.get('status')})"
+                f"Lazada search results returned non-JSON (HTTP {response.status})"
             ) from exc
 
         return parse_search(payload, max_price=max_price)
@@ -381,62 +389,31 @@ class LazadaMerchant:
             raise ValueError(f"LazadaMerchant cannot handle {ref.merchant.value}")
 
         await page.goto(ref.url(), wait_until="domcontentloaded", timeout=30_000)
-        await asyncio.sleep(1.0)
+        await think()
 
-        if await _detect_captcha(page):
-            return HumanActionRequired(
-                reason="captcha",
-                hint="Complete the Lazada security check in the browser window, then retry add_to_cart.",
-            )
-        if await _detect_login_required(page):
-            return HumanActionRequired(
-                reason="login",
-                hint="Sign in to Lazada SG in the open browser window, then retry add_to_cart.",
-            )
+        if (action := await _human_action(page, "add_to_cart")) is not None:
+            return action
 
         if qty > 1:
             await _set_pdp_quantity(page, qty)
+            await think(0.5, 1.5)
 
-        clicked = await _click_first_visible(page, _ADD_TO_CART_SELECTORS, timeout_ms=10_000)
+        clicked = await click_first_visible(page, _ADD_TO_CART_SELECTORS, timeout_ms=10_000)
         if not clicked:
-            if await _detect_captcha(page):
-                return HumanActionRequired(
-                    reason="captcha",
-                    hint="Complete the Lazada security check in the browser window, then retry add_to_cart.",
-                )
-            if await _detect_login_required(page):
-                return HumanActionRequired(
-                    reason="login",
-                    hint="Sign in to Lazada SG in the open browser window, then retry add_to_cart.",
-                )
+            if (action := await _human_action(page, "add_to_cart")) is not None:
+                return action
             raise RuntimeError(f"Could not find Add to Cart button on {ref.url()}")
 
         deadline = asyncio.get_running_loop().time() + self._confirm_timeout_s
         while asyncio.get_running_loop().time() < deadline:
-            if await _detect_captcha(page):
-                return HumanActionRequired(
-                    reason="captcha",
-                    hint="Complete the Lazada security check in the browser window, then retry add_to_cart.",
-                )
-            if await _detect_login_required(page):
-                return HumanActionRequired(
-                    reason="login",
-                    hint="Sign in to Lazada SG in the open browser window, then retry add_to_cart.",
-                )
-            if await _any_visible(page, _CART_SUCCESS_SELECTORS):
+            if (action := await _human_action(page, "add_to_cart")) is not None:
+                return action
+            if await any_visible(page, _CART_SUCCESS_SELECTORS):
                 return Added(ref=ref, qty=qty, confirmed=True)
             await asyncio.sleep(0.3)
 
-        if await _detect_login_required(page):
-            return HumanActionRequired(
-                reason="login",
-                hint="Sign in to Lazada SG in the open browser window, then retry add_to_cart.",
-            )
-        if await _detect_captcha(page):
-            return HumanActionRequired(
-                reason="captcha",
-                hint="Complete the Lazada security check in the browser window, then retry add_to_cart.",
-            )
+        if (action := await _human_action(page, "add_to_cart")) is not None:
+            return action
         return Added(ref=ref, qty=qty, confirmed=False)
 
     async def open_checkout(
@@ -451,26 +428,15 @@ class LazadaMerchant:
             )
 
         await page.goto(LAZADA_CART_URL, wait_until="domcontentloaded", timeout=30_000)
-        await asyncio.sleep(1.5)
+        await think()
 
-        if await _detect_captcha(page):
-            return HumanActionRequired(
-                reason="captcha",
-                hint="Complete the Lazada security check in the browser window, then retry checkout.",
-            )
-        if await _detect_login_required(page):
-            return HumanActionRequired(
-                reason="login",
-                hint="Sign in to Lazada SG in the open browser window, then retry checkout.",
-            )
+        if (action := await _human_action(page, "checkout")) is not None:
+            return action
 
         body_preview = (await page.locator("body").inner_text(timeout=5_000))[:1000]
         if "You haven't added anything here" in body_preview:
             if "Sign in" in body_preview or "Login" in body_preview:
-                return HumanActionRequired(
-                    reason="login",
-                    hint="Sign in to Lazada SG in the open browser window, then retry checkout.",
-                )
+                return _login_action("checkout")
             return CheckoutBlocked(
                 reason="empty_cart",
                 detail="Lazada cart is empty.",
@@ -480,7 +446,8 @@ class LazadaMerchant:
         if selection_result is not None:
             return selection_result
 
-        proceeded = await _click_first_visible(
+        await think(0.5, 1.5)
+        proceeded = await click_first_visible(
             page,
             _UNVERIFIED_CHECKOUT_BUTTON_SELECTORS,
             timeout_ms=8_000,
@@ -491,18 +458,10 @@ class LazadaMerchant:
                 detail="Could not locate the Proceed to Checkout button on Lazada cart.",
             )
 
-        await asyncio.sleep(2.0)
+        await think(2.0, 4.0)
 
-        if await _detect_captcha(page):
-            return HumanActionRequired(
-                reason="captcha",
-                hint="Complete the Lazada security check in the browser window, then retry checkout.",
-            )
-        if await _detect_login_required(page):
-            return HumanActionRequired(
-                reason="login",
-                hint="Sign in to Lazada SG in the open browser window, then retry checkout.",
-            )
+        if (action := await _human_action(page, "checkout")) is not None:
+            return action
 
         total = await self._read_checkout_total(page)
         if total is None:
@@ -571,12 +530,9 @@ class LazadaMerchant:
                 matched_expected.add(row_item_id)
 
             is_checked = await checkbox.is_checked()
-            if should_check and not is_checked:
+            if should_check != is_checked:
                 await checkbox.click()
-                await asyncio.sleep(0.2)
-            elif not should_check and is_checked:
-                await checkbox.click()
-                await asyncio.sleep(0.2)
+                await think(0.3, 0.9)
 
             if await checkbox.is_checked() != should_check:
                 return CheckoutBlocked(

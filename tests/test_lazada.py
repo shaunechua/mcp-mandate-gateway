@@ -3,18 +3,26 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 import json
 from typing import Any
 
 import pytest
 
 from mandate_gateway.domain import Added, Cents, MerchantId, ProductRef
+from mandate_gateway.merchants import _interact
 from mandate_gateway.merchants.lazada import (
     LazadaHumanActionError,
     LazadaMerchant,
     parse_checkout_total_candidates,
     parse_search,
 )
+
+
+@pytest.fixture(autouse=True)
+def _no_pacing(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(_interact, "PACE", 0.0)
 
 RECORDED_SEARCH_FIXTURE = {
     "mods": {
@@ -102,6 +110,7 @@ class _FakeLocator:
     def __init__(self, visible: bool = False, on_click: Any = None) -> None:
         self._visible = visible
         self._on_click = on_click
+        self.typed = ""
 
     @property
     def first(self) -> _FakeLocator:
@@ -110,24 +119,59 @@ class _FakeLocator:
     async def is_visible(self) -> bool:
         return self._visible
 
+    async def wait_for(self, **_kwargs: Any) -> None:
+        return None
+
+    async def bounding_box(self) -> None:
+        return None
+
     async def click(self) -> None:
         if self._on_click is not None:
             self._on_click()
+
+    async def press(self, _key: str) -> None:
+        return None
+
+    async def press_sequentially(self, text: str, **_kwargs: Any) -> None:
+        self.typed += text
+
+
+class _FakeResponse:
+    def __init__(self, *, status: int, url: str, text: str) -> None:
+        self.status = status
+        self.url = url
+        self._text = text
+
+    async def text(self) -> str:
+        return self._text
+
+
+class _FakeResponseInfo:
+    def __init__(self, response: _FakeResponse) -> None:
+        self._response = response
+
+    @property
+    async def value(self) -> _FakeResponse:
+        return self._response
 
 
 class _FakeSearchPage:
     def __init__(self, response: dict[str, Any], *, page_url: str = "https://www.lazada.sg/") -> None:
         self.url = page_url
-        self._response = response
+        self._response = _FakeResponse(**response)
+        self.search_box = _FakeLocator(visible=True)
 
     async def goto(self, url: str, **_kwargs: Any) -> None:
         self.url = url
 
-    def locator(self, _selector: str) -> _FakeLocator:
+    def locator(self, selector: str) -> _FakeLocator:
+        if selector == 'input#q, input[name="q"]':
+            return self.search_box
         return _FakeLocator(visible=False)
 
-    async def evaluate(self, _script: str, _arg: Any = None) -> dict[str, Any]:
-        return self._response
+    @asynccontextmanager
+    async def expect_response(self, _predicate: Any, **_kwargs: Any) -> AsyncIterator[_FakeResponseInfo]:
+        yield _FakeResponseInfo(self._response)
 
 
 class _FakeAddToCartPage:
@@ -174,6 +218,7 @@ def test_search_does_not_trip_captcha_when_product_name_contains_punish() -> Non
     )
 
     products = asyncio.run(LazadaMerchant().search(page, "punisher"))
+    assert page.search_box.typed == "punisher"
     assert len(products) == 1
     assert products[0].ref == ProductRef(MerchantId.LAZADA, "555666777", "888999")
     assert products[0].title == "The Punisher Graphic Tee (punish edition)"
