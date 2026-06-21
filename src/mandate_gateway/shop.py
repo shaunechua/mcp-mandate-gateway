@@ -125,7 +125,7 @@ class Shop:
         result = await merchant_impl.add_to_cart(page, ref, qty)
 
         match result:
-            case Added(ref=added_ref, qty=added_qty):
+            case Added(ref=added_ref, qty=added_qty, confirmed=confirmed):
                 cart = self._added_items.setdefault(added_ref.merchant, {})
                 cart[added_ref] = cart.get(added_ref, 0) + added_qty
                 self._audit.append(
@@ -133,13 +133,21 @@ class Shop:
                     merchant=added_ref.merchant.value,
                     product_ref=added_ref.encode(),
                     qty=added_qty,
+                    confirmed=confirmed,
                 )
-                return {
+                output: dict[str, Any] = {
                     "status": "added",
                     "merchant": added_ref.merchant.value,
                     "product_ref": added_ref.encode(),
                     "qty": added_qty,
+                    "confirmed": confirmed,
                 }
+                if not confirmed:
+                    output["note"] = (
+                        "No cart confirmation signal appeared after clicking Add to Cart; "
+                        "checkout verifies the cart contents before issuing a card."
+                    )
+                return output
             case HumanActionRequired(reason=reason, hint=hint):
                 return {
                     "status": "human_action_required",

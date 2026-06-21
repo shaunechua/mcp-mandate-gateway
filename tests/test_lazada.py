@@ -8,7 +8,7 @@ from typing import Any
 
 import pytest
 
-from mandate_gateway.domain import Cents, MerchantId, ProductRef
+from mandate_gateway.domain import Added, Cents, MerchantId, ProductRef
 from mandate_gateway.merchants.lazada import (
     LazadaHumanActionError,
     LazadaMerchant,
@@ -99,8 +99,9 @@ def test_parse_checkout_total_candidates_fails_closed_when_absent_or_ambiguous()
 
 
 class _FakeLocator:
-    def __init__(self, visible: bool = False) -> None:
+    def __init__(self, visible: bool = False, on_click: Any = None) -> None:
         self._visible = visible
+        self._on_click = on_click
 
     @property
     def first(self) -> _FakeLocator:
@@ -108,6 +109,10 @@ class _FakeLocator:
 
     async def is_visible(self) -> bool:
         return self._visible
+
+    async def click(self) -> None:
+        if self._on_click is not None:
+            self._on_click()
 
 
 class _FakeSearchPage:
@@ -123,6 +128,26 @@ class _FakeSearchPage:
 
     async def evaluate(self, _script: str, _arg: Any = None) -> dict[str, Any]:
         return self._response
+
+
+class _FakeAddToCartPage:
+    def __init__(self, *, show_success_after_click: bool) -> None:
+        self.url = "https://www.lazada.sg/"
+        self._show_success_after_click = show_success_after_click
+        self._clicked = False
+
+    async def goto(self, url: str, **_kwargs: Any) -> None:
+        self.url = url
+
+    def _handle_click(self) -> None:
+        self._clicked = True
+
+    def locator(self, selector: str) -> _FakeLocator:
+        if selector == 'button:has-text("Add to Cart")':
+            return _FakeLocator(visible=True, on_click=self._handle_click)
+        if selector == 'text="Added to cart"':
+            return _FakeLocator(visible=self._clicked and self._show_success_after_click)
+        return _FakeLocator(visible=False)
 
 
 def test_search_does_not_trip_captcha_when_product_name_contains_punish() -> None:
@@ -189,3 +214,16 @@ def test_search_reports_captcha_on_marker_url_or_non_json_captcha_body() -> None
     )
     with pytest.raises(RuntimeError, match="non-JSON"):
         asyncio.run(merchant.search(non_json_error_page, "chestnuts"))
+
+
+def test_add_to_cart_sets_confirmed_true_on_signal_and_false_on_timeout() -> None:
+    ref = ProductRef(MerchantId.LAZADA, "301150804", "527232410")
+    merchant = LazadaMerchant(confirm_timeout_s=0.05)
+
+    confirmed_page = _FakeAddToCartPage(show_success_after_click=True)
+    confirmed_result = asyncio.run(merchant.add_to_cart(confirmed_page, ref, qty=1))
+    assert confirmed_result == Added(ref=ref, qty=1, confirmed=True)
+
+    timeout_page = _FakeAddToCartPage(show_success_after_click=False)
+    timeout_result = asyncio.run(merchant.add_to_cart(timeout_page, ref, qty=1))
+    assert timeout_result == Added(ref=ref, qty=1, confirmed=False)

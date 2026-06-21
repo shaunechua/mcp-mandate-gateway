@@ -67,8 +67,9 @@ class FakeChain:
 class FakeMerchant:
     id = MerchantId.LAZADA
 
-    def __init__(self, checkout_result: CheckoutResult) -> None:
+    def __init__(self, checkout_result: CheckoutResult, *, add_confirmed: bool = True) -> None:
         self.checkout_result = checkout_result
+        self.add_confirmed = add_confirmed
         self.expected_seen: list[list[tuple[ProductRef, int]]] = []
 
     async def search(
@@ -80,7 +81,7 @@ class FakeMerchant:
         return []
 
     async def add_to_cart(self, page: Any, ref: ProductRef, qty: int) -> AddResult:
-        return Added(ref=ref, qty=qty)
+        return Added(ref=ref, qty=qty, confirmed=self.add_confirmed)
 
     async def open_checkout(
         self,
@@ -163,6 +164,8 @@ def test_shop_checkout_approved_issues_one_card_shows_audits_and_hides_secrets(
     ref = ProductRef(MerchantId.LAZADA, "301150804", "527232410")
     added = asyncio.run(shop.add_to_cart(ref, qty=2))
     assert added["status"] == "added"
+    assert added["confirmed"] is True
+    assert "note" not in added
 
     result = asyncio.run(shop.checkout(Cents(1500)))
     assert result["status"] == "ready_for_human_review"
@@ -315,6 +318,29 @@ def test_mock_mode_checkout_tracks_budget_and_denies_third_card(tmp_path: Path) 
     assert third["code"] == "insufficient_balance"
     assert len(issuer.issued_cards) == 2
     assert len(browser.shown_cards) == 2
+
+
+def test_shop_add_to_cart_reports_unconfirmed_with_checkout_verification_note(
+    tmp_path: Path,
+) -> None:
+    treasury_addr, _ = _setup_mandate(tmp_path)
+    merchant = FakeMerchant(CheckoutOpened(total=Cents(500)), add_confirmed=False)
+    shop = Shop(
+        state_dir=tmp_path,
+        treasury_address=treasury_addr,
+        browser=FakeBrowser(),
+        chain=FakeChain(),
+        issuer=CountingMockIssuer(),
+        merchants={MerchantId.LAZADA: merchant},
+        clock=lambda: NOW,
+    )
+
+    ref = ProductRef(MerchantId.LAZADA, "301150804", "527232410")
+    added = asyncio.run(shop.add_to_cart(ref, qty=1))
+    assert added["status"] == "added"
+    assert added["confirmed"] is False
+    assert "checkout" in added["note"].lower()
+    assert "cart" in added["note"].lower()
 
 
 def test_serve_environment_guard_and_mcp_tool_registration(tmp_path: Path) -> None:

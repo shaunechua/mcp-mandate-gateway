@@ -313,6 +313,9 @@ async def _click_first_visible(page: Page, selectors: Sequence[str], *, timeout_
 class LazadaMerchant:
     id: MerchantId = MerchantId.LAZADA
 
+    def __init__(self, *, confirm_timeout_s: float = 6.0) -> None:
+        self._confirm_timeout_s = confirm_timeout_s
+
     async def search(
         self,
         page: Page,
@@ -408,7 +411,7 @@ class LazadaMerchant:
                 )
             raise RuntimeError(f"Could not find Add to Cart button on {ref.url()}")
 
-        deadline = asyncio.get_running_loop().time() + 6.0
+        deadline = asyncio.get_running_loop().time() + self._confirm_timeout_s
         while asyncio.get_running_loop().time() < deadline:
             if await _detect_captcha(page):
                 return HumanActionRequired(
@@ -421,7 +424,7 @@ class LazadaMerchant:
                     hint="Sign in to Lazada SG in the open browser window, then retry add_to_cart.",
                 )
             if await _any_visible(page, _CART_SUCCESS_SELECTORS):
-                return Added(ref=ref, qty=qty)
+                return Added(ref=ref, qty=qty, confirmed=True)
             await asyncio.sleep(0.3)
 
         if await _detect_login_required(page):
@@ -434,7 +437,7 @@ class LazadaMerchant:
                 reason="captcha",
                 hint="Complete the Lazada security check in the browser window, then retry add_to_cart.",
             )
-        return Added(ref=ref, qty=qty)
+        return Added(ref=ref, qty=qty, confirmed=False)
 
     async def open_checkout(
         self,

@@ -176,6 +176,7 @@ class Product:
 class Added:
     ref: ProductRef
     qty: int
+    confirmed: bool
 
 
 @dataclass(frozen=True)
