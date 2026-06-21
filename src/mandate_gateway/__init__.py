@@ -1,0 +1,1 @@
+"""Mandate Gateway application package."""
