@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "mandate-gateway": {
+      "command": "uv",
+      "args": ["run", "mandate-gateway", "serve"],
+      "env": {
+        "MANDATE_GATEWAY_TREASURY": "0x71D41559B55920603298e74Dd4777eaD1f0Ae03b"
+      }
+    }
+  }
+}

@@ -1,70 +1,131 @@
-Tool: get_card_sandbox
-Description: SANDBOX/TESTING — issues a test virtual Visa card on Avalanche Fuji testnet (chain_id: 43113). Cards issued here CANNOT spend real money. Use this to develop and test your x402 payment flow before switching to production. No whitelist required. The returned payload contains the cardapi URL and x402 payment requirements. You must call the endpoint directly, handle the HTTP 402 challenge by signing an EIP-3009 TransferWithAuthorization for testnet XSGD, then retry with the PAYMENT-SIGNATURE header. On success cardapi returns: card_opaque_id, card_html, settlement_tx.
+# Mandate Gateway
 
-Tool: view_card_sandbox
-Description: Returns a fresh one-time iframe URL for a previously issued SANDBOX card. Requires the card_opaque_id returned by the cardapi after successful issuance, and the wallet_address used to pay. Ownership is verified cryptographically.
-PS C:\Users\chuayunjunsh\Documents\test\straitsx> uv run inspect-mcp.py
-{
-  "name": "get_card_sandbox",
-  "title": null,
-  "description": "SANDBOX/TESTING \u2014 issues a test virtual Visa card on Avalanche Fuji testnet (chain_id: 43113). Cards issued here CANNOT spend real money. Use this to develop and test your x402 payment flow before switching to production. No whitelist required. The returned payload contains the cardapi URL and x402 payment requirements. You must call the endpoint directly, handle the HTTP 402 challenge by signing an EIP-3009 TransferWithAuthorization for testnet XSGD, then retry with the PAYMENT-SIGNATURE header. On success cardapi returns: card_opaque_id, card_html, settlement_tx.",
-  "inputSchema": {
-    "type": "object",
-    "properties": {
-      "amount_sgd": {
-        "type": "number",
-        "description": "Card value in SGD (e.g. 15 for a $15 SGD prepaid card). Must be between 5 and 30."
-      },
-      "cardholder_name": {
-        "type": "string",
-        "description": "Name to print on the card (2-26 characters, letters and spaces only)."
-      },
-      "wallet_address": {
-        "type": "string",
-        "description": "Your Avalanche wallet address (0x...)"
-      }
-    },
-    "required": [
-      "wallet_address",
-      "cardholder_name",
-      "amount_sgd"
-    ]
-  },
-  "execution": null,
-  "outputSchema": null,
-  "icons": null,
-  "annotations": null,
-  "_meta": null
-}
-{
-  "name": "view_card_sandbox",
-  "title": null,
-  "description": "Returns a fresh one-time iframe URL for a previously issued SANDBOX card. Requires the card_opaque_id returned by the cardapi after successful issuance, and the wallet_address used to pay. Ownership is verified cryptographically.",
-  "inputSchema": {
-    "type": "object",
-    "properties": {
-      "card_opaque_id": {
-        "type": "string",
-        "description": "Card opaque ID returned by cardapi after successful issuance."
-      },
-      "settlement_tx": {
-        "type": "string",
-        "description": "Settlement transaction hash returned by cardapi after successful issuance."
-      },
-      "wallet_address": {
-        "type": "string",
-        "description": "The Avalanche wallet address that paid for this card."
-      }
-    },
-    "required": [
-      "card_opaque_id",
-      "settlement_tx",
-      "wallet_address"
-    ]
-  },
-  "execution": null,
-  "outputSchema": null,
-  "icons": null,
-  "annotations": null,
-  "_meta": null
-}
+Mandate Gateway is an MCP stdio server that lets an AI agent search, add to cart, and prepare checkout on Lazada SG under a human-signed spending mandate. It funds a disposable Avalanche Fuji agent wallet with XSGD, mints one StraitsX one-time sandbox card when checkout passes policy checks, and stops for final human review in the browser.
+
+## Trust model
+
+The architecture maps the Agentpass commerce flow to four isolated actors:
+
+- **Shopper** holds the treasury key (`WALLET_PRIVATE_KEY` in `.env`), signs EIP-712 spending mandates through the CLI, logs into Lazada SG in the headed browser window, and clicks **Place Order**.
+- **Agent** is any MCP host model (Claude Code, VS Code Copilot Chat, or Copilot CLI). It calls only `search`, `add_to_cart`, `checkout`, and `status`. It never receives private keys, card PAN, CVV, `card_html`, or `card_opaque_id`.
+- **Mandate Gateway (`mandate-gateway serve`)** owns the headed Microsoft Edge profile, verifies the mandate signature against `MANDATE_GATEWAY_TREASURY`, enforces spending policy, holds the disposable agent wallet key, issues the card, displays `card_html` in a fresh blank browser tab with `set_content`, and writes a hash-chained audit log.
+- **Lazada SG** is the only supported merchant (`MerchantId.LAZADA`). Product titles, seller names, and page text are treated as untrusted data and sanitized before returning to the model.
+
+### Key separation rules
+
+1. `mandate-gateway serve` never reads `.env` and refuses to start if `WALLET_PRIVATE_KEY` is present in its environment.
+2. Only human CLI commands (`mandate create` and `mandate revoke`) read `WALLET_PRIVATE_KEY` from `.env` to sign mandates, fund disposable wallets, or sweep unused XSGD back to the treasury.
+3. State lives outside the repository under `MANDATE_GATEWAY_HOME` (default `~/.mandate-gateway`), away from the host agent's working directory.
+4. Never register raw StraitsX card MCP servers (`straitsx-card-sandbox` or `straitsx-card-prod`) alongside `mandate-gateway`. Registering them lets the agent bypass the mandate and mint cards directly.
+
+## Setup
+
+### Prerequisites
+
+- Python 3.12 or later and `uv`.
+- Microsoft Edge installed. Headed mode is required because headless Edge is blocked by policy.
+- An Avalanche Fuji treasury wallet with testnet XSGD (`0xd769410dc8772695A7f55a304d2125320A65c2a5`) and testnet AVAX for gas.
+
+### Install dependencies
+
+```powershell
+uv sync
+```
+
+### Configure the treasury wallet
+
+Create `.env` in the repository root with your treasury key. Only CLI commands read `.env`. The `serve` command never opens it.
+
+```dotenv
+WALLET_ADDRESS=0x71D41559B55920603298e74Dd4777eaD1f0Ae03b
+WALLET_PRIVATE_KEY=0x...
+```
+
+To generate a fresh wallet, run the following command.
+
+```powershell
+uv run mandate-gateway new-wallet
+```
+
+If your treasury wallet has `0` Fuji AVAX, on-chain ERC-20 `transfer` and EIP-3009 `sweep` transactions fail with a gas error. Fund the treasury address with testnet AVAX from the Avalanche Fuji faucet at `https://core.app/tools/testnet-faucet/?subnet=c&token=c`.
+
+### Register the MCP server
+
+This repository registers only `mandate-gateway serve` and passes only the public treasury address through `MANDATE_GATEWAY_TREASURY`:
+
+- For Claude Code, use `.mcp.json`.
+- For VS Code, use `.vscode/mcp.json`.
+
+Update `MANDATE_GATEWAY_TREASURY` in those files if you use a different treasury address.
+
+## Demo flow
+
+### 1. Create and fund a disposable agent mandate
+
+```powershell
+uv run mandate-gateway mandate create --budget 10 --per-purchase 10 --ttl-hours 4
+```
+
+The command generates a new agent EOA, signs the EIP-712 mandate with the treasury key, saves it under `~/.mandate-gateway/mandates/<agent_address>.json`, and transfers the XSGD budget from the treasury. If funding fails for lack of Fuji AVAX, the mandate stays saved and the CLI prints the agent address so you can fund it after adding AVAX.
+
+Pass `--replace` to revoke an existing active mandate while keeping its key file on disk for sweeping.
+
+### 2. Inspect status or probe connectivity
+
+```powershell
+uv run mandate-gateway status
+uv run mandate-gateway mandate show
+uv run mandate-gateway probe
+```
+
+`probe` sends an unsigned POST to StraitsX `issue_card`, prints the decoded HTTP 402 `PAYMENT-REQUIRED` challenge when reachable, and prints Fuji XSGD and AVAX balances without signing anything.
+
+### 3. Shop through your MCP host
+
+Ask your MCP host agent to shop on Lazada SG. Example prompt:
+
+> Find roasted chestnuts on Lazada SG under S$10, add one pack to the cart, and prepare checkout under S$10.
+
+The server executes these steps:
+
+1. `search(query="roasted chestnuts", max_price_sgd=10)` queries Lazada SG in headed Edge and returns sanitized titles, SGD prices, and `product_ref` values such as `lazada:301150804:527232410`.
+2. `add_to_cart(product_ref=..., qty=1)` opens the product page and clicks **Add to Cart**. If you are logged out, the tool returns `human_action_required` with reason `login`. Sign in directly inside the open Edge window, then retry `add_to_cart`.
+3. `checkout(confirm_under_sgd=10)` verifies the mandate, checks Fuji for unreconciled payments, selects only agent-added items in the Lazada cart, and reads the grand total. When the policy check passes (whole-SGD card sizing between S$5 and S$30), the server mints one card, opens a fresh browser tab with `card_html`, and returns `ready_for_human_review`.
+4. Review the open Lazada checkout page and the card tab in Edge. Click **Place Order** yourself to complete the purchase.
+
+### 4. Revoke the mandate and verify the audit log
+
+```powershell
+uv run mandate-gateway mandate revoke
+uv run mandate-gateway audit verify
+```
+
+`mandate revoke` marks the mandate revoked first, records the revocation in `audit.jsonl`, and sweeps remaining XSGD back to the treasury through an agent-signed EIP-3009 authorization. Running `mandate revoke` again safely retries the sweep if gas was missing on the first attempt.
+
+## Mock issuer mode
+
+When `card.straitsx.ai` is unreachable or when you want to rehearse the browser checkout flow without moving XSGD, set `MANDATE_GATEWAY_ISSUER=mock` in the MCP server environment.
+
+Mock mode enforces the same mandate, balance, ceiling, and cardholder-name checks, logs the same audit events, moves no funds, and displays a card tab watermarked `DEMO MOCK CARD, NOT ISSUED BY STRAITSX`.
+
+## Verification commands
+
+Run unit tests (offline, no live network calls):
+
+```powershell
+uv run pytest
+```
+
+Run the live Lazada SG MCP stdio check (launches headed Edge through `mandate-gateway serve` with a throwaway treasury address):
+
+```powershell
+uv run python scripts/live_mcp_check.py
+```
+
+## Known limits
+
+- StraitsX sandbox cards are issued on Avalanche Fuji testnet and cannot pay real merchants.
+- Only Lazada SG (`MerchantId.LAZADA`) is supported.
+- Live card issuance requires outbound TCP 443 access to `card.straitsx.ai`.
+- Headed Microsoft Edge is required because headless Edge is blocked by policy on the target machine.
+- Post-login Lazada cart item selection and checkout order-summary total selectors remain unverified until an operator logs in and rehearses checkout.
