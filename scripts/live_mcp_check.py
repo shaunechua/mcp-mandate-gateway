@@ -27,6 +27,10 @@ def _extract_json_payload(result: object) -> dict:
 
 
 async def main() -> int:
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    if hasattr(sys.stderr, "reconfigure"):
+        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
     throwaway_treasury = Account.create().address
     with tempfile.TemporaryDirectory(prefix="mandate-gateway-live-") as temp_home:
         env = {
