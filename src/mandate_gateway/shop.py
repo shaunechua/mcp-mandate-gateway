@@ -6,9 +6,10 @@ import asyncio
 from collections.abc import Callable, Mapping
 from pathlib import Path
 import time
-from typing import Any, Protocol
+from typing import Any
 
 from mandate_gateway.audit import AuditBroken, AuditLog, AuditValid
+from mandate_gateway.browser import BrowserSession
 from mandate_gateway.domain import (
     Added,
     Cents,
@@ -27,7 +28,6 @@ from mandate_gateway.mandate import (
     normalize_address,
 )
 from mandate_gateway.merchants import MERCHANTS, Merchant
-from mandate_gateway.merchants.lazada import LazadaHumanActionError
 from mandate_gateway.policy import Approved, Denied, authorize
 from mandate_gateway.straitsx import (
     CardIssueFailed,
@@ -38,19 +38,13 @@ from mandate_gateway.straitsx import (
 )
 
 
-class BrowserController(Protocol):
-    async def page_for(self, merchant: MerchantId) -> Any: ...
-    async def show_card(self, card_html: str) -> None: ...
-    async def close(self) -> None: ...
-
-
 class Shop:
     def __init__(
         self,
         *,
         state_dir: Path,
         treasury_address: str,
-        browser: BrowserController,
+        browser: BrowserSession,
         chain: ChainClient,
         issuer: CardIssuer,
         merchants: Mapping[MerchantId, Merchant] | None = None,
@@ -89,16 +83,15 @@ class Shop:
 
         merchant_impl = self._merchants[merchant]
         page = await self._browser.page_for(merchant)
-        try:
-            products = await merchant_impl.search(page, cleaned_query, max_price=max_price)
-        except LazadaHumanActionError as exc:
+        result = await merchant_impl.search(page, cleaned_query, max_price=max_price)
+        if isinstance(result, HumanActionRequired):
             return {
                 "status": "human_action_required",
-                "reason": exc.action.reason,
-                "hint": exc.action.hint,
+                "reason": result.reason,
+                "hint": result.hint,
             }
 
-        sliced = products[:limit]
+        sliced = result[:limit]
         return {
             "status": "ok",
             "merchant": merchant.value,

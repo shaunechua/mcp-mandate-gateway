@@ -38,15 +38,11 @@ MAX_ALLOWED_TIMEOUT_SECONDS = 900
 _CARDHOLDER_NAME_RE = re.compile(r"^[A-Za-z ]{2,26}\Z")
 
 
-class CardIssueError(Exception):
-    """Base error for card issuance failures."""
-
-
-class CardIssueFailed(CardIssueError):
+class CardIssueFailed(Exception):
     """Issuance failed before settlement (nothing signed or server rejected before settling)."""
 
 
-class CardIssueUnknown(CardIssueError):
+class CardIssueUnknown(Exception):
     """Signed authorization was transmitted but the settlement outcome is unknown."""
 
     def __init__(self, message: str, *, nonce: str, valid_before: int) -> None:

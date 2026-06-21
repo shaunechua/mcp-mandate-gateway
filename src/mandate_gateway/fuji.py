@@ -92,10 +92,6 @@ class FujiError(Exception):
     """Raised when a Fuji RPC or XSGD contract interaction fails."""
 
 
-class InsufficientGasError(FujiError):
-    """Raised when the treasury wallet lacks Fuji AVAX to pay transaction gas."""
-
-
 @dataclass(frozen=True)
 class SignedEip3009:
     authorization: dict[str, Any]
@@ -271,7 +267,7 @@ class FujiClient:
     def _require_gas_balance(self, sender: str, required_wei: int) -> None:
         avax_wei = self.avax_balance_wei(sender)
         if avax_wei == 0 or avax_wei < required_wei:
-            raise InsufficientGasError(
+            raise FujiError(
                 f"Treasury {sender} has insufficient Fuji AVAX for gas "
                 f"(balance: {avax_wei / 10**18:.6f} AVAX, needed: ~{required_wei / 10**18:.6f} AVAX). "
                 "Fund it from the Avalanche Fuji faucet (https://core.app/tools/testnet-faucet/?subnet=c&token=c) "

@@ -10,10 +10,9 @@ from typing import Any
 
 import pytest
 
-from mandate_gateway.domain import Added, Cents, MerchantId, ProductRef
+from mandate_gateway.domain import Added, Cents, HumanActionRequired, MerchantId, ProductRef
 from mandate_gateway.merchants import _interact
 from mandate_gateway.merchants.lazada import (
-    LazadaHumanActionError,
     LazadaMerchant,
     parse_checkout_total_candidates,
     parse_search,
@@ -235,9 +234,9 @@ def test_search_reports_captcha_on_marker_url_or_non_json_captcha_body() -> None
             "text": json.dumps({"mods": {"listItems": []}}),
         }
     )
-    with pytest.raises(LazadaHumanActionError) as exc_url:
-        asyncio.run(merchant.search(marker_url_page, "chestnuts"))
-    assert exc_url.value.action.reason == "captcha"
+    url_result = asyncio.run(merchant.search(marker_url_page, "chestnuts"))
+    assert isinstance(url_result, HumanActionRequired)
+    assert url_result.reason == "captcha"
 
     html_captcha_page = _FakeSearchPage(
         {
@@ -246,9 +245,9 @@ def test_search_reports_captcha_on_marker_url_or_non_json_captcha_body() -> None
             "text": "<html><body><script src='baxia.js'>punish</script></body></html>",
         }
     )
-    with pytest.raises(LazadaHumanActionError) as exc_html:
-        asyncio.run(merchant.search(html_captcha_page, "chestnuts"))
-    assert exc_html.value.action.reason == "captcha"
+    html_result = asyncio.run(merchant.search(html_captcha_page, "chestnuts"))
+    assert isinstance(html_result, HumanActionRequired)
+    assert html_result.reason == "captcha"
 
     non_json_error_page = _FakeSearchPage(
         {

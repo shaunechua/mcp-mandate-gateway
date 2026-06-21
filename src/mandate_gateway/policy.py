@@ -14,19 +14,6 @@ from mandate_gateway.domain import (
 )
 from mandate_gateway.mandate import MandateState, MandateTerms
 
-type DenialCode = Literal[
-    "invalid_amount",
-    "revoked",
-    "expired",
-    "merchant_not_allowed",
-    "over_ceiling",
-    "card_over_ceiling",
-    "over_card_limit",
-    "over_per_purchase_cap",
-    "insufficient_balance",
-]
-
-
 @dataclass(frozen=True)
 class Approved:
     card_amount: Cents
@@ -34,11 +21,18 @@ class Approved:
 
 @dataclass(frozen=True)
 class Denied:
-    code: DenialCode
+    code: Literal[
+        "invalid_amount",
+        "revoked",
+        "expired",
+        "merchant_not_allowed",
+        "over_ceiling",
+        "card_over_ceiling",
+        "over_card_limit",
+        "over_per_purchase_cap",
+        "insufficient_balance",
+    ]
     message: str
-
-
-type Decision = Approved | Denied
 
 
 def size_card_amount(total: Cents) -> Cents:
@@ -55,7 +49,7 @@ def authorize(
     confirm_under: Cents,
     balance: Cents,
     now: int,
-) -> Decision:
+) -> Approved | Denied:
     if int(total) <= 0 or int(confirm_under) <= 0:
         return Denied(
             code="invalid_amount",

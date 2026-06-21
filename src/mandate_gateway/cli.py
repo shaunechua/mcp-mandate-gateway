@@ -15,7 +15,7 @@ from eth_account import Account
 
 from mandate_gateway.audit import AuditBroken, AuditLog, AuditValid
 from mandate_gateway.domain import format_sgd, resolve_gateway_mode, resolve_state_dir, sgd_to_cents
-from mandate_gateway.fuji import FujiClient, FujiError, InsufficientGasError, MockChain
+from mandate_gateway.fuji import FujiClient, FujiError, MockChain
 from mandate_gateway.mandate import (
     ActiveMandateExistsError,
     create_mandate,
@@ -101,7 +101,7 @@ def _cmd_mandate_create(args: argparse.Namespace) -> int:
     fuji = FujiClient()
     try:
         tx_hash = fuji.transfer_xsgd(treasury_key, record.terms.agent_wallet, record.terms.budget)
-    except (InsufficientGasError, FujiError) as exc:
+    except FujiError as exc:
         print(
             f"WARNING: Mandate saved, but funding agent wallet {record.terms.agent_wallet} failed: {exc}",
             file=sys.stderr,
@@ -179,7 +179,7 @@ def _cmd_mandate_revoke() -> int:
     fuji = FujiClient()
     try:
         tx_hash = fuji.sweep_xsgd(updated.state.agent_private_key, treasury_key)
-    except (InsufficientGasError, FujiError) as exc:
+    except FujiError as exc:
         print(
             f"Mandate is revoked, but sweeping {updated.terms.agent_wallet} failed: {exc}",
             file=sys.stderr,

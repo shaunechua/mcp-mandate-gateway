@@ -21,7 +21,7 @@ from mandate_gateway.domain import (
 )
 from mandate_gateway.fuji import ChainClient, FujiClient, MockChain
 from mandate_gateway.mandate import normalize_address
-from mandate_gateway.shop import BrowserController, Shop
+from mandate_gateway.shop import Shop
 from mandate_gateway.straitsx import CardIssuer, build_card_issuer, resolve_cardholder_name
 
 SERVER_INSTRUCTIONS = (
@@ -63,7 +63,7 @@ def create_server(
     *,
     environ: Mapping[str, str] | None = None,
     state_dir: Path | None = None,
-    browser: BrowserController | None = None,
+    browser: BrowserSession | None = None,
     chain: ChainClient | None = None,
     issuer: CardIssuer | None = None,
 ) -> MCPServer[None]:

@@ -42,9 +42,6 @@ class AuditBroken:
     reason: str
 
 
-type AuditVerifyResult = AuditValid | AuditBroken
-
-
 def _reject_forbidden_keys(value: Any) -> None:
     if isinstance(value, dict):
         for key, item in value.items():
@@ -151,7 +148,7 @@ class AuditLog:
             )
         return entries
 
-    def verify(self) -> AuditVerifyResult:
+    def verify(self) -> AuditValid | AuditBroken:
         if not self._path.exists():
             return AuditValid(count=0, head_hash=GENESIS_HASH)
 

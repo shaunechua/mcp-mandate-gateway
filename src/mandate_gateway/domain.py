@@ -190,12 +190,9 @@ class CheckoutOpened:
     total: Cents
 
 
-type CheckoutBlockReason = Literal["empty_cart", "unexpected_cart_items", "unreadable_total"]
-
-
 @dataclass(frozen=True)
 class CheckoutBlocked:
-    reason: CheckoutBlockReason
+    reason: Literal["empty_cart", "unexpected_cart_items", "unreadable_total"]
     detail: str
 
 

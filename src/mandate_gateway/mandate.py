@@ -21,15 +21,11 @@ MANDATE_DOMAIN_NAME = "MandateGateway"
 MANDATE_DOMAIN_VERSION = "1"
 
 
-class MandateError(Exception):
-    """Base error for mandate lifecycle failures."""
-
-
-class MandateVerificationError(MandateError):
+class MandateVerificationError(Exception):
     """Raised when a mandate signature or trust anchor fails verification."""
 
 
-class ActiveMandateExistsError(MandateError):
+class ActiveMandateExistsError(Exception):
     """Raised when creating a mandate while a non-revoked mandate is active."""
 
 

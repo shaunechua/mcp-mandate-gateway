@@ -120,12 +120,6 @@ _UNVERIFIED_ORDER_TOTAL_SELECTORS = (
 )
 
 
-class LazadaHumanActionError(Exception):
-    def __init__(self, action: HumanActionRequired) -> None:
-        super().__init__(action.hint)
-        self.action = action
-
-
 def parse_sgd_price(raw: Any) -> Cents | None:
     if raw is None or isinstance(raw, bool):
         return None
@@ -337,20 +331,20 @@ class LazadaMerchant:
         page: Page,
         query: str,
         max_price: Cents | None = None,
-    ) -> list[Product]:
+    ) -> list[Product] | HumanActionRequired:
         if not page.url.startswith("https://www.lazada.sg"):
             await page.goto(LAZADA_BASE_URL, wait_until="domcontentloaded", timeout=30_000)
             await think()
 
         if await _detect_captcha(page):
-            raise LazadaHumanActionError(_captcha_action("search"))
+            return _captcha_action("search")
 
         search_box = page.locator(_SEARCH_INPUT_SELECTOR).first
         try:
             await search_box.wait_for(state="visible", timeout=10_000)
         except PlaywrightTimeoutError as exc:
             if await _detect_captcha(page):
-                raise LazadaHumanActionError(_captcha_action("search")) from exc
+                return _captcha_action("search")
             raise RuntimeError("Could not find the Lazada search box") from exc
 
         await type_like_user(search_box, query)
@@ -361,18 +355,18 @@ class LazadaMerchant:
             response = await response_info.value
         except PlaywrightTimeoutError as exc:
             if await _detect_captcha(page):
-                raise LazadaHumanActionError(_captcha_action("search")) from exc
+                return _captcha_action("search")
             raise RuntimeError("Lazada search results did not load") from exc
 
         body_text = await response.text()
         if _url_has_captcha_marker(response.url):
-            raise LazadaHumanActionError(_captcha_action("search"))
+            return _captcha_action("search")
 
         try:
             payload = json.loads(body_text)
         except json.JSONDecodeError as exc:
             if _text_has_captcha_marker(body_text):
-                raise LazadaHumanActionError(_captcha_action("search")) from exc
+                return _captcha_action("search")
             raise RuntimeError(
                 f"Lazada search results returned non-JSON (HTTP {response.status})"
             ) from exc
