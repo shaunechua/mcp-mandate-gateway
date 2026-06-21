@@ -8,6 +8,7 @@ from decimal import Decimal, InvalidOperation
 import json
 import re
 from typing import Any
+from urllib.parse import parse_qsl, urlsplit
 
 from playwright.async_api import Page
 
@@ -34,6 +35,13 @@ _PDP_LINK_IDS_RE = re.compile(r"-i([0-9]+)(?:-s([0-9]+))?\.html", re.IGNORECASE)
 
 _CAPTCHA_MARKERS = (
     "punish",
+    "x5sec",
+    "baxia",
+    "_____tmd_____",
+    "rgv587_flag",
+)
+
+_URL_SUBSTRING_CAPTCHA_MARKERS = (
     "x5sec",
     "baxia",
     "_____tmd_____",
@@ -215,6 +223,25 @@ def _text_has_captcha_marker(text: str) -> bool:
     return any(marker in lowered for marker in _CAPTCHA_MARKERS)
 
 
+def _url_has_captcha_marker(url: str) -> bool:
+    if not url:
+        return False
+    parsed = urlsplit(url)
+    path_lower = parsed.path.lower()
+    segments = [seg for seg in path_lower.split("/") if seg]
+    if "punish" in segments:
+        return True
+    if any(marker in path_lower for marker in _URL_SUBSTRING_CAPTCHA_MARKERS):
+        return True
+    for key, value in parse_qsl(parsed.query, keep_blank_values=True):
+        if key.lower() == "q":
+            continue
+        combined = f"{key}={value}".lower()
+        if any(marker in combined for marker in _CAPTCHA_MARKERS):
+            return True
+    return False
+
+
 async def _any_visible(page: Page, selectors: Sequence[str]) -> bool:
     for selector in selectors:
         locator = page.locator(selector).first
@@ -227,7 +254,7 @@ async def _any_visible(page: Page, selectors: Sequence[str]) -> bool:
 
 
 async def _detect_captcha(page: Page, *, body_text: str = "") -> bool:
-    if _text_has_captcha_marker(page.url) or _text_has_captcha_marker(body_text):
+    if _url_has_captcha_marker(page.url) or _text_has_captcha_marker(body_text):
         return True
     return await _any_visible(page, _CAPTCHA_SELECTORS)
 
@@ -317,7 +344,7 @@ class LazadaMerchant:
 
         body_text = str(response.get("text") or "")
         resp_url = str(response.get("url") or "")
-        if _text_has_captcha_marker(resp_url) or _text_has_captcha_marker(body_text):
+        if _url_has_captcha_marker(resp_url):
             raise LazadaHumanActionError(
                 HumanActionRequired(
                     reason="captcha",
@@ -328,6 +355,13 @@ class LazadaMerchant:
         try:
             payload = json.loads(body_text)
         except json.JSONDecodeError as exc:
+            if _text_has_captcha_marker(body_text):
+                raise LazadaHumanActionError(
+                    HumanActionRequired(
+                        reason="captcha",
+                        hint="Complete the Lazada security check in the browser window, then retry search.",
+                    )
+                ) from exc
             raise RuntimeError(
                 f"Lazada catalog endpoint returned non-JSON (HTTP {response.get('status')})"
             ) from exc

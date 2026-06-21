@@ -2,8 +2,16 @@
 
 from __future__ import annotations
 
+import asyncio
+import json
+from typing import Any
+
+import pytest
+
 from mandate_gateway.domain import Cents, MerchantId, ProductRef
 from mandate_gateway.merchants.lazada import (
+    LazadaHumanActionError,
+    LazadaMerchant,
     parse_checkout_total_candidates,
     parse_search,
 )
@@ -88,3 +96,96 @@ def test_parse_checkout_total_candidates_fails_closed_when_absent_or_ambiguous()
     assert parse_checkout_total_candidates(["S$12.30", "S$14.80"]) is None
     assert parse_checkout_total_candidates(["no price here"]) is None
     assert parse_checkout_total_candidates([]) is None
+
+
+class _FakeLocator:
+    def __init__(self, visible: bool = False) -> None:
+        self._visible = visible
+
+    @property
+    def first(self) -> _FakeLocator:
+        return self
+
+    async def is_visible(self) -> bool:
+        return self._visible
+
+
+class _FakeSearchPage:
+    def __init__(self, response: dict[str, Any], *, page_url: str = "https://www.lazada.sg/") -> None:
+        self.url = page_url
+        self._response = response
+
+    async def goto(self, url: str, **_kwargs: Any) -> None:
+        self.url = url
+
+    def locator(self, _selector: str) -> _FakeLocator:
+        return _FakeLocator(visible=False)
+
+    async def evaluate(self, _script: str, _arg: Any = None) -> dict[str, Any]:
+        return self._response
+
+
+def test_search_does_not_trip_captcha_when_product_name_contains_punish() -> None:
+    fixture = {
+        "mods": {
+            "listItems": [
+                {
+                    "name": "The Punisher Graphic Tee (punish edition)",
+                    "price": "19.90",
+                    "priceShow": "$19.90",
+                    "itemId": "555666777",
+                    "skuId": "888999",
+                    "sellerName": "Comics SG",
+                }
+            ]
+        }
+    }
+    page = _FakeSearchPage(
+        {
+            "status": 200,
+            "url": "https://www.lazada.sg/catalog/?ajax=true&q=punisher",
+            "text": json.dumps(fixture),
+        }
+    )
+
+    products = asyncio.run(LazadaMerchant().search(page, "punisher"))
+    assert len(products) == 1
+    assert products[0].ref == ProductRef(MerchantId.LAZADA, "555666777", "888999")
+    assert products[0].title == "The Punisher Graphic Tee (punish edition)"
+    assert products[0].price == Cents(1990)
+
+
+def test_search_reports_captcha_on_marker_url_or_non_json_captcha_body() -> None:
+    merchant = LazadaMerchant()
+
+    marker_url_page = _FakeSearchPage(
+        {
+            "status": 200,
+            "url": "https://www.lazada.sg/catalog/_____tmd_____/punish?x5secdata=abc",
+            "text": json.dumps({"mods": {"listItems": []}}),
+        }
+    )
+    with pytest.raises(LazadaHumanActionError) as exc_url:
+        asyncio.run(merchant.search(marker_url_page, "chestnuts"))
+    assert exc_url.value.action.reason == "captcha"
+
+    html_captcha_page = _FakeSearchPage(
+        {
+            "status": 200,
+            "url": "https://www.lazada.sg/catalog/?ajax=true&q=chestnuts",
+            "text": "<html><body><script src='baxia.js'>punish</script></body></html>",
+        }
+    )
+    with pytest.raises(LazadaHumanActionError) as exc_html:
+        asyncio.run(merchant.search(html_captcha_page, "chestnuts"))
+    assert exc_html.value.action.reason == "captcha"
+
+    non_json_error_page = _FakeSearchPage(
+        {
+            "status": 502,
+            "url": "https://www.lazada.sg/catalog/?ajax=true&q=chestnuts",
+            "text": "<html><body>502 Bad Gateway</body></html>",
+        }
+    )
+    with pytest.raises(RuntimeError, match="non-JSON"):
+        asyncio.run(merchant.search(non_json_error_page, "chestnuts"))
