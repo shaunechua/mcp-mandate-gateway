@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from enum import StrEnum
@@ -12,6 +13,7 @@ from typing import Literal, NewType
 import unicodedata
 
 Cents = NewType("Cents", int)
+type GatewayMode = Literal["live", "mock"]
 
 XSGD_UNITS_PER_CENT = 10_000
 MIN_CARD_CENTS = Cents(500)
@@ -45,6 +47,23 @@ def resolve_state_dir(override: Path | None = None) -> Path:
     if env_home:
         return Path(env_home).expanduser().resolve()
     return (Path.home() / ".mandate-gateway").resolve()
+
+
+def resolve_gateway_mode(
+    override: str | None = None,
+    *,
+    environ: Mapping[str, str] | None = None,
+) -> GatewayMode:
+    env = os.environ if environ is None else environ
+    raw = override if override is not None else env.get("MANDATE_GATEWAY_MODE")
+    selected = (raw or "live").strip().lower()
+    if selected == "live":
+        return "live"
+    if selected == "mock":
+        return "mock"
+    raise ValueError(
+        f"Unknown MANDATE_GATEWAY_MODE value: {selected!r} (expected 'live' or 'mock')"
+    )
 
 
 def cents_to_xsgd_units(amount: Cents) -> int:

@@ -14,8 +14,8 @@ from dotenv import load_dotenv
 from eth_account import Account
 
 from mandate_gateway.audit import AuditBroken, AuditLog, AuditValid
-from mandate_gateway.domain import format_sgd, resolve_state_dir, sgd_to_cents
-from mandate_gateway.fuji import FujiClient, FujiError, InsufficientGasError
+from mandate_gateway.domain import format_sgd, resolve_gateway_mode, resolve_state_dir, sgd_to_cents
+from mandate_gateway.fuji import FujiClient, FujiError, InsufficientGasError, MockChain
 from mandate_gateway.mandate import (
     ActiveMandateExistsError,
     create_mandate,
@@ -203,13 +203,16 @@ def _cmd_mandate_revoke() -> int:
 
 def _cmd_status() -> int:
     state_dir = resolve_state_dir()
+    mode = resolve_gateway_mode()
     treasury = _resolve_treasury_address_for_cli()
     fuji = FujiClient()
+    agent_chain = MockChain(state_dir) if mode == "mock" else fuji
     records = list_mandates(state_dir)
     non_revoked = [rec for rec in records if rec.state.revoked_at is None]
     active = non_revoked[0] if non_revoked else None
 
     output: dict[str, Any] = {
+        "mode": mode,
         "state_dir": str(state_dir),
         "treasury": treasury,
         "active_mandate": None,
@@ -223,7 +226,7 @@ def _cmd_status() -> int:
 
     if active is not None:
         try:
-            agent_xsgd = format_sgd(fuji.xsgd_balance(active.terms.agent_wallet))
+            agent_xsgd = format_sgd(agent_chain.xsgd_balance(active.terms.agent_wallet))
         except Exception as exc:
             agent_xsgd = f"error: {exc}"
         output["active_mandate"] = {

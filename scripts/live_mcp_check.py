@@ -36,7 +36,7 @@ async def main() -> int:
         }
         env["MANDATE_GATEWAY_TREASURY"] = throwaway_treasury
         env["MANDATE_GATEWAY_HOME"] = temp_home
-        env["MANDATE_GATEWAY_ISSUER"] = "mock"
+        env["MANDATE_GATEWAY_MODE"] = "mock"
 
         cli_bin = shutil.which("mandate-gateway")
         if cli_bin is None:
@@ -58,6 +58,13 @@ async def main() -> int:
 
                 tools = await session.list_tools()
                 print("MCP tools:", sorted(tool.name for tool in tools.tools))
+
+                status_res = await session.call_tool("status", arguments={})
+                status_data = _extract_json_payload(status_res)
+                print("Status mode:", status_data.get("mode"))
+                if status_data.get("mode") != "mock":
+                    print(f"FAIL: expected status mode 'mock', got {status_data}", file=sys.stderr)
+                    return 1
 
                 search_res = await session.call_tool(
                     "search",

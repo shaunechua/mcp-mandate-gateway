@@ -13,8 +13,13 @@ from typing import Any
 from mcp.server.mcpserver import MCPServer
 
 from mandate_gateway.browser import BrowserSession
-from mandate_gateway.domain import ProductRef, resolve_state_dir, sgd_to_cents
-from mandate_gateway.fuji import ChainClient, FujiClient
+from mandate_gateway.domain import (
+    ProductRef,
+    resolve_gateway_mode,
+    resolve_state_dir,
+    sgd_to_cents,
+)
+from mandate_gateway.fuji import ChainClient, FujiClient, MockChain
 from mandate_gateway.mandate import normalize_address
 from mandate_gateway.shop import BrowserController, Shop
 from mandate_gateway.straitsx import CardIssuer, build_card_issuer, resolve_cardholder_name
@@ -64,10 +69,15 @@ def create_server(
 ) -> MCPServer[None]:
     env = os.environ if environ is None else environ
     treasury_address = validate_serve_environment(env)
+    mode = resolve_gateway_mode(environ=env)
     resolved_state = resolve_state_dir(state_dir)
     active_browser = browser if browser is not None else BrowserSession(resolved_state)
-    active_chain = chain if chain is not None else FujiClient()
-    active_issuer = issuer if issuer is not None else build_card_issuer(env.get("MANDATE_GATEWAY_ISSUER"))
+    active_chain = (
+        chain
+        if chain is not None
+        else (MockChain(resolved_state) if mode == "mock" else FujiClient())
+    )
+    active_issuer = issuer if issuer is not None else build_card_issuer(mode)
     cardholder_name = resolve_cardholder_name(env.get("CARDHOLDER_NAME"))
 
     shop = Shop(
@@ -77,6 +87,7 @@ def create_server(
         chain=active_chain,
         issuer=active_issuer,
         cardholder_name=cardholder_name,
+        mode=mode,
     )
 
     @asynccontextmanager

@@ -14,6 +14,7 @@ from mandate_gateway.domain import (
     Cents,
     CheckoutBlocked,
     CheckoutOpened,
+    GatewayMode,
     HumanActionRequired,
     MerchantId,
     ProductRef,
@@ -54,6 +55,7 @@ class Shop:
         issuer: CardIssuer,
         merchants: Mapping[MerchantId, Merchant] | None = None,
         cardholder_name: str = DEFAULT_CARDHOLDER_NAME,
+        mode: GatewayMode = "live",
         clock: Callable[[], int] | None = None,
     ) -> None:
         self._state_dir = state_dir
@@ -63,6 +65,7 @@ class Shop:
         self._issuer = issuer
         self._merchants = merchants if merchants is not None else MERCHANTS
         self._cardholder_name = validate_cardholder_name(cardholder_name)
+        self._mode: GatewayMode = mode
         self._clock = clock or (lambda: int(time.time()))
         self._audit = AuditLog(state_dir / "audit.jsonl")
         self._added_items: dict[MerchantId, dict[ProductRef, int]] = {}
@@ -413,6 +416,7 @@ class Shop:
         except MandateVerificationError as exc:
             return {
                 "status": "ok",
+                "mode": self._mode,
                 "treasury": self._treasury_address,
                 "mandate": {"status": "invalid", "error": str(exc)},
                 "session_cart": session_cart,
@@ -450,6 +454,7 @@ class Shop:
 
         return {
             "status": "ok",
+            "mode": self._mode,
             "treasury": self._treasury_address,
             "mandate": mandate_info,
             "session_cart": session_cart,

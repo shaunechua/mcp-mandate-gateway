@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import os
+from pathlib import Path
 import secrets
 import time
 from typing import Any, Protocol
@@ -13,8 +14,14 @@ from eth_account.messages import encode_typed_data
 from web3 import Web3
 from web3.types import TxParams
 
+from mandate_gateway.audit import AuditLog
 from mandate_gateway.domain import Cents, cents_to_xsgd_units, xsgd_units_to_cents
-from mandate_gateway.mandate import FUJI_CHAIN_ID, normalize_address
+from mandate_gateway.mandate import (
+    FUJI_CHAIN_ID,
+    mandate_file_path,
+    normalize_address,
+    read_mandate_file,
+)
 
 FUJI_RPC_URL = "https://api.avax-test.network/ext/bc/C/rpc"
 FUJI_NETWORK = "eip155:43113"
@@ -103,6 +110,32 @@ class SignedEip3009:
 class ChainClient(Protocol):
     def xsgd_balance(self, address: str) -> Cents: ...
     def authorization_used(self, agent: str, nonce: str) -> bool: ...
+
+
+class MockChain:
+    """Offline ChainClient backed by stored mandate budgets and card_issued audit entries."""
+
+    def __init__(self, state_dir: Path) -> None:
+        self._state_dir = state_dir
+        self._audit = AuditLog(state_dir / "audit.jsonl")
+
+    def xsgd_balance(self, address: str) -> Cents:
+        normalized = normalize_address(address)
+        path = mandate_file_path(self._state_dir, normalized)
+        if not path.exists():
+            return Cents(0)
+        record = read_mandate_file(path)
+        target = normalized.lower()
+        spent = sum(
+            int(entry.data.get("card_amount_cents", 0))
+            for entry in self._audit.read_entries()
+            if entry.kind == "card_issued"
+            and str(entry.data.get("agent_wallet", "")).lower() == target
+        )
+        return Cents(max(0, int(record.terms.budget) - spent))
+
+    def authorization_used(self, agent: str, nonce: str) -> bool:
+        return False
 
 
 def parse_bytes32_hex(nonce: str) -> bytes:

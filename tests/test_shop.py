@@ -6,6 +6,7 @@ import asyncio
 from collections.abc import Sequence
 import json
 from pathlib import Path
+import time
 from typing import Any
 
 from eth_account import Account
@@ -22,6 +23,7 @@ from mandate_gateway.domain import (
     Product,
     ProductRef,
 )
+from mandate_gateway.fuji import MockChain
 from mandate_gateway.mandate import create_mandate
 from mandate_gateway.server import create_server, validate_serve_environment
 from mandate_gateway.shop import Shop
@@ -268,24 +270,104 @@ def test_shop_checkout_blocks_on_unreconciled_payment_and_clears_after_expiry(
     assert len(retry_issuer.issued_cards) == 1
 
 
+def test_mock_mode_checkout_tracks_budget_and_denies_third_card(tmp_path: Path) -> None:
+    treasury = Account.create()
+    record, _ = create_mandate(
+        tmp_path,
+        treasury_private_key=treasury.key.hex(),
+        budget=Cents(1000),
+        per_purchase_cap=Cents(1000),
+        expires_at=NOW + 3600,
+        now=NOW,
+    )
+    browser = FakeBrowser()
+    chain = MockChain(tmp_path)
+    issuer = CountingMockIssuer()
+    merchant = FakeMerchant(CheckoutOpened(total=Cents(450)))
+    shop = Shop(
+        state_dir=tmp_path,
+        treasury_address=treasury.address,
+        browser=browser,
+        chain=chain,
+        issuer=issuer,
+        merchants={MerchantId.LAZADA: merchant},
+        mode="mock",
+        clock=lambda: NOW,
+    )
+
+    assert chain.authorization_used(record.terms.agent_wallet, "0x" + "11" * 32) is False
+    initial_status = shop.status()
+    assert initial_status["mode"] == "mock"
+    assert initial_status["mandate"]["remaining_balance_sgd"] == "10.00"
+
+    first = asyncio.run(shop.checkout(Cents(600)))
+    assert first["status"] == "ready_for_human_review"
+    assert first["card_amount_sgd"] == "5.00"
+    assert shop.status()["mandate"]["remaining_balance_sgd"] == "5.00"
+
+    second = asyncio.run(shop.checkout(Cents(600)))
+    assert second["status"] == "ready_for_human_review"
+    assert second["card_amount_sgd"] == "5.00"
+    assert shop.status()["mandate"]["remaining_balance_sgd"] == "0.00"
+
+    third = asyncio.run(shop.checkout(Cents(600)))
+    assert third["status"] == "denied"
+    assert third["code"] == "insufficient_balance"
+    assert len(issuer.issued_cards) == 2
+    assert len(browser.shown_cards) == 2
+
+
 def test_serve_environment_guard_and_mcp_tool_registration(tmp_path: Path) -> None:
-    treasury = Account.create().address
+    treasury = Account.create()
     with pytest.raises(RuntimeError, match="WALLET_PRIVATE_KEY"):
         validate_serve_environment(
             {
                 "WALLET_PRIVATE_KEY": "0x" + "11" * 32,
-                "MANDATE_GATEWAY_TREASURY": treasury,
+                "MANDATE_GATEWAY_TREASURY": treasury.address,
             }
         )
 
     with pytest.raises(RuntimeError, match="MANDATE_GATEWAY_TREASURY"):
         validate_serve_environment({})
 
-    server = create_server(
-        environ={"MANDATE_GATEWAY_TREASURY": treasury, "MANDATE_GATEWAY_ISSUER": "mock"},
+    with pytest.raises(ValueError, match="MANDATE_GATEWAY_MODE"):
+        create_server(
+            environ={"MANDATE_GATEWAY_TREASURY": treasury.address, "MANDATE_GATEWAY_MODE": "bogus"},
+            state_dir=tmp_path,
+            browser=FakeBrowser(),
+        )
+
+    create_mandate(
+        tmp_path,
+        treasury_private_key=treasury.key.hex(),
+        budget=Cents(1000),
+        per_purchase_cap=Cents(1000),
+        expires_at=int(time.time()) + 3600,
+    )
+
+    mock_server = create_server(
+        environ={"MANDATE_GATEWAY_TREASURY": treasury.address, "MANDATE_GATEWAY_MODE": "mock"},
         state_dir=tmp_path,
         browser=FakeBrowser(),
-        chain=FakeChain(),
     )
-    tools = asyncio.run(server.list_tools())
+    tools = asyncio.run(mock_server.list_tools())
     assert {tool.name for tool in tools} == {"search", "add_to_cart", "checkout", "status"}
+
+    mock_status_res = asyncio.run(mock_server.call_tool("status", {}))
+    mock_status = mock_status_res.structured_content
+    assert mock_status is not None
+    assert mock_status["mode"] == "mock"
+    assert mock_status["mandate"]["status"] == "active"
+    assert mock_status["mandate"]["remaining_balance_sgd"] == "10.00"
+
+    live_server = create_server(
+        environ={"MANDATE_GATEWAY_TREASURY": treasury.address},
+        state_dir=tmp_path,
+        browser=FakeBrowser(),
+        chain=FakeChain(balance=Cents(700)),
+    )
+    live_status_res = asyncio.run(live_server.call_tool("status", {}))
+    live_status = live_status_res.structured_content
+    assert live_status is not None
+    assert live_status["mode"] == "live"
+    assert live_status["mandate"]["remaining_balance_sgd"] == "7.00"

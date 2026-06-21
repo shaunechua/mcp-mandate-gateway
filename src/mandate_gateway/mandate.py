@@ -251,27 +251,25 @@ def save_new_mandate(state_dir: Path, record: MandateRecord) -> Path:
     return path
 
 
+def read_mandate_file(path: Path) -> MandateRecord:
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise MandateVerificationError(f"Cannot read mandate file {path}: {exc}") from exc
+    return _deserialize_record(raw)
+
+
 def list_mandates(state_dir: Path) -> list[MandateRecord]:
     directory = mandates_dir(state_dir)
     if not directory.exists():
         return []
-    records: list[MandateRecord] = []
-    for path in sorted(directory.glob("*.json")):
-        try:
-            raw = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
-            raise MandateVerificationError(f"Cannot read mandate file {path}: {exc}") from exc
-        records.append(_deserialize_record(raw))
+    records = [read_mandate_file(path) for path in sorted(directory.glob("*.json"))]
     records.sort(key=lambda rec: (rec.state.created_at, rec.terms.agent_wallet), reverse=True)
     return records
 
 
 def load_mandate_file(path: Path, *, expected_treasury: str) -> MandateRecord:
-    try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        raise MandateVerificationError(f"Cannot read mandate file {path}: {exc}") from exc
-    record = _deserialize_record(raw)
+    record = read_mandate_file(path)
     verify_mandate(record.terms, record.state.signature, expected_treasury=expected_treasury)
     return record
 

@@ -17,6 +17,7 @@ import httpx
 
 from mandate_gateway.domain import (
     Cents,
+    GatewayMode,
     MAX_CARD_CENTS,
     MIN_CARD_CENTS,
     cents_to_xsgd_units,
@@ -448,10 +449,9 @@ class MockCardIssuer:
         )
 
 
-def build_card_issuer(mode: str | None = None) -> CardIssuer:
-    selected = (mode or os.environ.get("MANDATE_GATEWAY_ISSUER") or "straitsx").strip().lower()
-    if selected == "straitsx":
+def build_card_issuer(mode: GatewayMode = "live") -> CardIssuer:
+    if mode == "live":
         return StraitsXCardIssuer()
-    if selected == "mock":
+    if mode == "mock":
         return MockCardIssuer()
-    raise ValueError(f"Unknown MANDATE_GATEWAY_ISSUER value: {selected!r} (expected 'straitsx' or 'mock')")
+    raise ValueError(f"Unknown gateway mode: {mode!r} (expected 'live' or 'mock')")

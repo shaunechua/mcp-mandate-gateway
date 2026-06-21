@@ -102,11 +102,11 @@ uv run mandate-gateway audit verify
 
 `mandate revoke` marks the mandate revoked first, records the revocation in `audit.jsonl`, and sweeps remaining XSGD back to the treasury through an agent-signed EIP-3009 authorization. Running `mandate revoke` again safely retries the sweep if gas was missing on the first attempt.
 
-## Mock issuer mode
+## Mock mode
 
-When `card.straitsx.ai` is unreachable or when you want to rehearse the browser checkout flow without moving XSGD, set `MANDATE_GATEWAY_ISSUER=mock` in the MCP server environment.
+When `card.straitsx.ai` is unreachable or when you want to rehearse the full browser checkout flow without Fuji AVAX or on-chain XSGD, set `MANDATE_GATEWAY_MODE=mock` in the MCP server environment (the default is `live`).
 
-Mock mode enforces the same mandate, balance, ceiling, and cardholder-name checks, logs the same audit events, moves no funds, and displays a card tab watermarked `DEMO MOCK CARD, NOT ISSUED BY STRAITSX`.
+In `mock` mode, `mandate-gateway serve` uses both `MockCardIssuer` and `MockChain`. `MockChain` computes each agent wallet's remaining balance from its signed mandate budget minus `card_amount_cents` of its `card_issued` audit entries, so checkout runs the exact same policy checks as `live` mode without moving funds. The `status` tool and CLI command report the active `mode`, and issued mock cards display a browser tab watermarked `DEMO MOCK CARD, NOT ISSUED BY STRAITSX`.
 
 ## Verification commands
 
