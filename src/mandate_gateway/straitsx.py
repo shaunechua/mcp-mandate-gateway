@@ -108,6 +108,13 @@ def encode_base64_json(payload: dict[str, Any]) -> str:
     return base64.b64encode(raw).decode("ascii")
 
 
+def describe_http_error(exc: httpx.HTTPError, timeout: float) -> str:
+    # Async httpx timeouts carry an empty message, so name the exception type.
+    if isinstance(exc, httpx.TimeoutException):
+        return f"{type(exc).__name__}, no response within {timeout:g}s"
+    return f"{type(exc).__name__}, {exc}" if str(exc) else type(exc).__name__
+
+
 def _extract_challenge_requirement(
     challenge: dict[str, Any],
     *,
@@ -232,7 +239,9 @@ async def probe_card_api(
                 headers={"Accept": "application/json", "Content-Type": "application/json"},
             )
         except httpx.HTTPError as exc:
-            raise CardIssueFailed(f"Cannot reach StraitsX card API ({issue_url}): {exc}") from exc
+            raise CardIssueFailed(
+                f"Cannot reach StraitsX card API ({issue_url}): {describe_http_error(exc, timeout)}"
+            ) from exc
 
     if response.status_code != 402:
         raise CardIssueFailed(
@@ -291,7 +300,7 @@ class StraitsXCardIssuer:
                 )
             except httpx.HTTPError as exc:
                 raise CardIssueFailed(
-                    f"Failed to fetch StraitsX payment challenge: {exc}"
+                    f"Failed to fetch StraitsX payment challenge: {describe_http_error(exc, self._timeout)}"
                 ) from exc
 
             if challenge_resp.status_code != 402:
@@ -341,7 +350,7 @@ class StraitsXCardIssuer:
                 )
             except httpx.HTTPError as exc:
                 raise CardIssueUnknown(
-                    f"Signed payment was sent but HTTP response failed: {exc}",
+                    f"Signed payment was sent but HTTP response failed: {describe_http_error(exc, self._timeout)}",
                     nonce=signed.nonce,
                     valid_before=signed.valid_before,
                 ) from exc
