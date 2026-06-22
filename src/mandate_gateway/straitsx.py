@@ -222,6 +222,26 @@ def _build_payment_payload(
     return payload
 
 
+_JSON_HEADERS = {"Accept": "application/json", "Content-Type": "application/json"}
+
+
+async def _fetch_challenge(
+    client: httpx.AsyncClient, issue_url: str, body: dict[str, Any], timeout: float
+) -> dict[str, Any]:
+    try:
+        response = await client.post(issue_url, json=body, headers=_JSON_HEADERS)
+    except httpx.HTTPError as exc:
+        raise CardIssueFailed(
+            f"Cannot reach StraitsX card API ({issue_url}): {describe_http_error(exc, timeout)}"
+        ) from exc
+    if response.status_code != 402:
+        raise CardIssueFailed(f"Expected HTTP 402 from {issue_url}, received {response.status_code}")
+    header = response.headers.get("PAYMENT-REQUIRED")
+    if not header:
+        raise CardIssueFailed("HTTP 402 response missing PAYMENT-REQUIRED header")
+    return decode_base64_json(header)
+
+
 async def probe_card_api(
     *,
     issue_url: str = STRAITSX_SANDBOX_ISSUE_URL,
@@ -231,26 +251,9 @@ async def probe_card_api(
     transport: httpx.AsyncBaseTransport | None = None,
 ) -> dict[str, Any]:
     validate_cardholder_name(cardholder_name)
+    body = {"amount_sgd": amount_sgd, "cardholder_name": cardholder_name}
     async with httpx.AsyncClient(timeout=timeout, transport=transport) as client:
-        try:
-            response = await client.post(
-                issue_url,
-                json={"amount_sgd": amount_sgd, "cardholder_name": cardholder_name},
-                headers={"Accept": "application/json", "Content-Type": "application/json"},
-            )
-        except httpx.HTTPError as exc:
-            raise CardIssueFailed(
-                f"Cannot reach StraitsX card API ({issue_url}): {describe_http_error(exc, timeout)}"
-            ) from exc
-
-    if response.status_code != 402:
-        raise CardIssueFailed(
-            f"Expected HTTP 402 from {issue_url}, received {response.status_code}"
-        )
-    header = response.headers.get("PAYMENT-REQUIRED")
-    if not header:
-        raise CardIssueFailed("HTTP 402 response missing PAYMENT-REQUIRED header")
-    return decode_base64_json(header)
+        return await _fetch_challenge(client, issue_url, body, timeout)
 
 
 class StraitsXCardIssuer:
@@ -282,37 +285,10 @@ class StraitsXCardIssuer:
         validated_name = validate_cardholder_name(cardholder_name)
         amount_sgd = _validate_card_amount(card_amount)
         expected_units = cents_to_xsgd_units(card_amount)
-        body = {
-            "amount_sgd": amount_sgd,
-            "cardholder_name": validated_name,
-        }
-        base_headers = {
-            "Accept": "application/json",
-            "Content-Type": "application/json",
-        }
+        body = {"amount_sgd": amount_sgd, "cardholder_name": validated_name}
 
         async with httpx.AsyncClient(timeout=self._timeout, transport=self._transport) as client:
-            try:
-                challenge_resp = await client.post(
-                    self._issue_url,
-                    json=body,
-                    headers=base_headers,
-                )
-            except httpx.HTTPError as exc:
-                raise CardIssueFailed(
-                    f"Failed to fetch StraitsX payment challenge: {describe_http_error(exc, self._timeout)}"
-                ) from exc
-
-            if challenge_resp.status_code != 402:
-                raise CardIssueFailed(
-                    f"Expected HTTP 402 challenge, received {challenge_resp.status_code}"
-                )
-
-            encoded_challenge = challenge_resp.headers.get("PAYMENT-REQUIRED")
-            if not encoded_challenge:
-                raise CardIssueFailed("HTTP 402 response missing PAYMENT-REQUIRED header")
-
-            challenge = decode_base64_json(encoded_challenge)
+            challenge = await _fetch_challenge(client, self._issue_url, body, self._timeout)
             version, requirement, domain = _extract_challenge_requirement(
                 challenge,
                 expected_units=expected_units,
@@ -342,17 +318,18 @@ class StraitsXCardIssuer:
 
             on_signed(signed.nonce, signed.valid_before)
 
+            def unknown(message: str) -> CardIssueUnknown:
+                return CardIssueUnknown(message, nonce=signed.nonce, valid_before=signed.valid_before)
+
             try:
                 paid_resp = await client.post(
                     self._issue_url,
                     json=body,
-                    headers={**base_headers, "PAYMENT-SIGNATURE": payment_header},
+                    headers={**_JSON_HEADERS, "PAYMENT-SIGNATURE": payment_header},
                 )
             except httpx.HTTPError as exc:
-                raise CardIssueUnknown(
-                    f"Signed payment was sent but HTTP response failed: {describe_http_error(exc, self._timeout)}",
-                    nonce=signed.nonce,
-                    valid_before=signed.valid_before,
+                raise unknown(
+                    f"Signed payment was sent but HTTP response failed: {describe_http_error(exc, self._timeout)}"
                 ) from exc
 
         if 400 <= paid_resp.status_code < 500:
@@ -360,50 +337,25 @@ class StraitsXCardIssuer:
                 f"StraitsX rejected payment before settlement (HTTP {paid_resp.status_code})"
             )
 
-        if paid_resp.status_code >= 500 or not paid_resp.is_success:
-            raise CardIssueUnknown(
-                f"StraitsX returned ambiguous HTTP {paid_resp.status_code} after payment submission",
-                nonce=signed.nonce,
-                valid_before=signed.valid_before,
-            )
+        if not paid_resp.is_success:
+            raise unknown(f"StraitsX returned ambiguous HTTP {paid_resp.status_code} after payment submission")
 
         try:
             data = paid_resp.json()
         except ValueError as exc:
-            raise CardIssueUnknown(
-                "StraitsX returned non-JSON body after payment submission",
-                nonce=signed.nonce,
-                valid_before=signed.valid_before,
-            ) from exc
+            raise unknown("StraitsX returned non-JSON body after payment submission") from exc
 
         if not isinstance(data, dict):
-            raise CardIssueUnknown(
-                "StraitsX returned unexpected response shape after payment submission",
-                nonce=signed.nonce,
-                valid_before=signed.valid_before,
-            )
+            raise unknown("StraitsX returned unexpected response shape after payment submission")
 
-        opaque_id = data.get("card_opaque_id")
-        settlement_tx = data.get("settlement_tx")
-        card_html = data.get("card_html")
-        if (
-            not isinstance(opaque_id, str)
-            or not opaque_id
-            or not isinstance(settlement_tx, str)
-            or not settlement_tx
-            or not isinstance(card_html, str)
-            or not card_html
-        ):
-            raise CardIssueUnknown(
-                "StraitsX response missing card_opaque_id, settlement_tx, or card_html",
-                nonce=signed.nonce,
-                valid_before=signed.valid_before,
-            )
+        keys = ("card_opaque_id", "settlement_tx", "card_html")
+        if not all(isinstance(data.get(key), str) and data[key] for key in keys):
+            raise unknown("StraitsX response missing card_opaque_id, settlement_tx, or card_html")
 
         return IssuedCard(
-            card_opaque_id=opaque_id,
-            settlement_tx=settlement_tx,
-            card_html=card_html,
+            card_opaque_id=data["card_opaque_id"],
+            settlement_tx=data["settlement_tx"],
+            card_html=data["card_html"],
         )
 
 
