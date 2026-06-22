@@ -18,6 +18,7 @@ from mandate_gateway.domain import (
     HumanActionRequired,
     MerchantId,
     ProductRef,
+    StoreBadge,
 )
 from mandate_gateway.merchants import _interact
 from mandate_gateway.merchants.lazada import (
@@ -103,6 +104,108 @@ def test_parse_search_without_max_price_returns_all_valid_items() -> None:
         "lazada:11223344",
     ]
     assert products[1].price == Cents(2450)
+
+
+def test_parse_search_extracts_typed_product_metadata_and_drops_unknown_values() -> None:
+    payload = {
+        "mods": {
+            "listItems": [
+                {
+                    "itemId": "301150804",
+                    "skuId": "527232410",
+                    "name": "Yifon Roasted Chestnuts 100g",
+                    "price": "1.67",
+                    "originalPrice": "2.50",
+                    "originalPriceShow": "$2.50",
+                    "discount": "33% Off",
+                    "ratingScore": "4.868131868131868",
+                    "review": "728",
+                    "itemSoldCntShow": "52.5K sold",
+                    "location": "Singapore\u200b",
+                    "inStock": True,
+                    "brandName": "Yifon",
+                    "icons": [{"bizType": "Redmart", "group": "3"}],
+                    "skus": [{"id": "301150804_SGAMZ-527232410"}],
+                    "thumbs": [],
+                },
+                {
+                    "itemId": "400000001",
+                    "skuId": "400000002",
+                    "name": "Generic Unrated Case",
+                    "price": "5.00",
+                    "originalPriceShow": "",
+                    "ratingScore": "",
+                    "review": "",
+                    "location": "China",
+                    "inStock": False,
+                    "brandName": "No Brand",
+                    "icons": [
+                        {"bizType": "coins"},
+                        {"bizType": "campaign"},
+                        {"bizType": "untrusted_injected_badge"},
+                    ],
+                    "skus": [{"id": "400000001_SGAMZ-400000002"}],
+                    "thumbs": [{"skuId": "1"}, {"skuId": "2"}],
+                },
+                {
+                    "itemId": "500000001",
+                    "skuId": "500000002",
+                    "name": "Flagship Headphones",
+                    "price": "99.00",
+                    "originalPrice": "99.00",
+                    "itemSoldCntShow": "1.2M sold",
+                    "icons": [{"bizType": "lazPick"}, {"bizType": "lazMall"}],
+                    "skus": [{"id": "a"}, {"id": "b"}],
+                },
+                {
+                    "itemId": "600000001",
+                    "skuId": "600000002",
+                    "name": "Choice Cable",
+                    "price": "3.00",
+                    "itemSoldCntShow": "120 sold",
+                    "icons": [{"bizType": "choice"}],
+                },
+            ]
+        }
+    }
+
+    products = parse_search(payload)
+    assert len(products) == 4
+
+    first = products[0]
+    assert first.rating == 4.87
+    assert first.review_count == 728
+    assert first.sold_count == 52500
+    assert first.ships_from == "Singapore"
+    assert first.in_stock is True
+    assert first.original_price == Cents(250)
+    assert first.discount_pct == 33
+    assert first.brand == "Yifon"
+    assert first.store_badge is StoreBadge.REDMART
+    assert first.has_variants is False
+
+    second = products[1]
+    assert second.rating is None
+    assert second.review_count is None
+    assert second.sold_count is None
+    assert second.ships_from == "China"
+    assert second.in_stock is False
+    assert second.original_price is None
+    assert second.discount_pct is None
+    assert second.brand is None
+    assert second.store_badge is None
+    assert second.has_variants is True
+
+    third = products[2]
+    assert third.original_price is None
+    assert third.sold_count == 1_200_000
+    assert third.store_badge is StoreBadge.LAZMALL
+    assert third.has_variants is True
+
+    fourth = products[3]
+    assert fourth.sold_count == 120
+    assert fourth.store_badge is StoreBadge.CHOICE
+    assert fourth.has_variants is False
 
 
 def test_parse_checkout_total_candidates_fails_closed_when_absent_or_ambiguous() -> None:

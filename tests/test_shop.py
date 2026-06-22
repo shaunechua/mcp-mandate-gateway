@@ -22,6 +22,7 @@ from mandate_gateway.domain import (
     MerchantId,
     Product,
     ProductRef,
+    StoreBadge,
 )
 from mandate_gateway.fuji import MockChain
 from mandate_gateway.mandate import create_mandate
@@ -68,9 +69,16 @@ class FakeChain:
 class FakeMerchant:
     id = MerchantId.LAZADA
 
-    def __init__(self, checkout_result: CheckoutResult, *, add_confirmed: bool = True) -> None:
+    def __init__(
+        self,
+        checkout_result: CheckoutResult,
+        *,
+        add_confirmed: bool = True,
+        search_results: list[Product] | None = None,
+    ) -> None:
         self.checkout_result = checkout_result
         self.add_confirmed = add_confirmed
+        self.search_results = search_results or []
         self.expected_seen: list[list[tuple[ProductRef, int]]] = []
 
     async def search(
@@ -79,7 +87,7 @@ class FakeMerchant:
         query: str,
         max_price: Cents | None = None,
     ) -> list[Product]:
-        return []
+        return list(self.search_results)
 
     async def add_to_cart(self, page: Any, ref: ProductRef, qty: int) -> AddResult:
         return Added(ref=ref, qty=qty, confirmed=self.add_confirmed)
@@ -319,6 +327,59 @@ def test_mock_mode_checkout_tracks_budget_and_denies_third_card(tmp_path: Path) 
     assert third["code"] == "insufficient_balance"
     assert len(issuer.issued_cards) == 2
     assert len(browser.shown_cards) == 2
+
+
+def test_shop_search_returns_typed_product_fields(tmp_path: Path) -> None:
+    treasury_addr, _ = _setup_mandate(tmp_path)
+    product = Product(
+        ref=ProductRef(MerchantId.LAZADA, "301150804", "527232410"),
+        title="Yifon Roasted Chestnuts",
+        price=Cents(167),
+        seller="RedMart",
+        rating=4.868,
+        review_count=728,
+        sold_count=52500,
+        ships_from="Singapore",
+        in_stock=True,
+        original_price=Cents(200),
+        discount_pct=17,
+        brand="Yifon",
+        store_badge=StoreBadge.REDMART,
+        has_variants=False,
+    )
+    merchant = FakeMerchant(CheckoutOpened(total=Cents(500)), search_results=[product])
+    shop = Shop(
+        state_dir=tmp_path,
+        treasury_address=treasury_addr,
+        browser=FakeBrowser(),
+        chain=FakeChain(),
+        issuer=CountingMockIssuer(),
+        merchants={MerchantId.LAZADA: merchant},
+        clock=lambda: NOW,
+    )
+
+    response = asyncio.run(shop.search("roasted chestnuts"))
+    assert response["status"] == "ok"
+    assert response["results"] == [
+        {
+            "product_ref": "lazada:301150804:527232410",
+            "title": "Yifon Roasted Chestnuts",
+            "price_sgd": "1.67",
+            "price_cents": 167,
+            "original_price_sgd": "2.00",
+            "discount_pct": 17,
+            "seller": "RedMart",
+            "brand": "Yifon",
+            "store_badge": "redmart",
+            "rating": 4.87,
+            "review_count": 728,
+            "sold_count": 52500,
+            "ships_from": "Singapore",
+            "in_stock": True,
+            "has_variants": False,
+            "url": "https://www.lazada.sg/products/pdp-i301150804-s527232410.html",
+        }
+    ]
 
 
 def test_shop_add_to_cart_reports_unconfirmed_with_checkout_verification_note(

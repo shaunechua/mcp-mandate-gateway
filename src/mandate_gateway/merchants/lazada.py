@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from decimal import Decimal, InvalidOperation
 import json
+import math
 import re
 from typing import Any
 from urllib.parse import parse_qsl, urlsplit
@@ -14,6 +15,7 @@ from playwright.async_api import Page, Response
 from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 
 from mandate_gateway.domain import (
+    MAX_SHORT_MERCHANT_TEXT_LENGTH,
     AddResult,
     Added,
     Cents,
@@ -24,6 +26,8 @@ from mandate_gateway.domain import (
     MerchantId,
     Product,
     ProductRef,
+    StoreBadge,
+    sanitize_merchant_text,
 )
 from mandate_gateway.merchants._interact import (
     any_visible,
@@ -38,8 +42,27 @@ LAZADA_CART_URL = "https://cart.lazada.sg/cart"
 _DIGITS_RE = re.compile(r"^[0-9]+\Z")
 _PRICE_NUMBER_RE = re.compile(r"^(?:S\$|SGD|\$)?\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)\Z", re.IGNORECASE)
 _INLINE_PRICE_RE = re.compile(r"(?:S\$|SGD|\$)\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)", re.IGNORECASE)
+_SOLD_COUNT_RE = re.compile(
+    r"^\s*([0-9][0-9,]*(?:\.[0-9]+)?)\s*([KkMm])?\+?\s+sold\s*\Z", re.IGNORECASE
+)
+_DISCOUNT_PCT_RE = re.compile(r"^\s*-?\s*([0-9]{1,2})\s*%(?:\s*off)?\s*\Z", re.IGNORECASE)
 _PDP_LINK_IDS_RE = re.compile(r"[-/]i([0-9]+)(?:-s([0-9]+))?\.html", re.IGNORECASE)
 _EMPTY_CART_MARKERS = ("You haven't added anything here", "Your cart is empty")
+
+_STORE_BADGE_BY_BIZ_TYPE: dict[str, StoreBadge] = {
+    "lazmall": StoreBadge.LAZMALL,
+    "redmart": StoreBadge.REDMART,
+    "choice": StoreBadge.CHOICE,
+    "lazpick": StoreBadge.LAZPICK,
+    "taofashion": StoreBadge.TAOFASHION,
+}
+_STORE_BADGE_PRIORITY: tuple[StoreBadge, ...] = (
+    StoreBadge.LAZMALL,
+    StoreBadge.REDMART,
+    StoreBadge.CHOICE,
+    StoreBadge.LAZPICK,
+    StoreBadge.TAOFASHION,
+)
 
 _CAPTCHA_MARKERS = (
     "punish",
@@ -162,6 +185,110 @@ def parse_checkout_total_candidates(texts: Sequence[str]) -> Cents | None:
     return next(iter(found))
 
 
+def _parse_rating(raw: Any) -> float | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    text = str(raw).strip()
+    if not text:
+        return None
+    try:
+        value = float(text)
+    except ValueError:
+        return None
+    if not math.isfinite(value) or not (0.0 <= value <= 5.0):
+        return None
+    return round(value, 2)
+
+
+def _parse_review_count(raw: Any) -> int | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    text = str(raw).strip().replace(",", "")
+    if not _DIGITS_RE.match(text):
+        return None
+    return int(text)
+
+
+def _parse_sold_count(raw: Any) -> int | None:
+    if not isinstance(raw, str):
+        return None
+    match = _SOLD_COUNT_RE.match(raw)
+    if match is None:
+        return None
+    numeric = match.group(1).replace(",", "")
+    suffix = (match.group(2) or "").lower()
+    try:
+        dec = Decimal(numeric)
+    except InvalidOperation:
+        return None
+    if not dec.is_finite() or dec < 0:
+        return None
+    multiplier = 1_000_000 if suffix == "m" else (1_000 if suffix == "k" else 1)
+    return int(dec * multiplier)
+
+
+def _parse_discount_pct(raw: Any) -> int | None:
+    if not isinstance(raw, str):
+        return None
+    match = _DISCOUNT_PCT_RE.match(raw)
+    if match is None:
+        return None
+    pct = int(match.group(1))
+    if not (1 <= pct <= 99):
+        return None
+    return pct
+
+
+def _parse_short_text(raw: Any) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    cleaned = sanitize_merchant_text(raw, max_length=MAX_SHORT_MERCHANT_TEXT_LENGTH)
+    return cleaned or None
+
+
+def _parse_brand(raw: Any) -> str | None:
+    cleaned = _parse_short_text(raw)
+    if cleaned is None or cleaned.lower() == "no brand":
+        return None
+    return cleaned
+
+
+def _parse_original_price(entry: Mapping[str, Any], price: Cents) -> Cents | None:
+    orig = parse_sgd_price(entry.get("originalPrice"))
+    if orig is None:
+        orig = parse_sgd_price(entry.get("originalPriceShow"))
+    if orig is None or int(orig) <= int(price):
+        return None
+    return orig
+
+
+def _parse_store_badge(raw_icons: Any) -> StoreBadge | None:
+    if not isinstance(raw_icons, list):
+        return None
+    matched: set[StoreBadge] = set()
+    for icon in raw_icons:
+        if not isinstance(icon, dict):
+            continue
+        biz_type = icon.get("bizType")
+        if not isinstance(biz_type, str):
+            continue
+        badge = _STORE_BADGE_BY_BIZ_TYPE.get(biz_type.strip().lower())
+        if badge is not None:
+            matched.add(badge)
+    for badge in _STORE_BADGE_PRIORITY:
+        if badge in matched:
+            return badge
+    return None
+
+
+def _has_variants(entry: Mapping[str, Any]) -> bool:
+    skus = entry.get("skus")
+    if isinstance(skus, list) and len(skus) > 1:
+        return True
+    thumbs = entry.get("thumbs")
+    return isinstance(thumbs, list) and len(thumbs) > 1
+
+
 def parse_search(
     payload: dict[str, Any],
     max_price: Cents | None = None,
@@ -206,12 +333,23 @@ def parse_search(
         if encoded in seen_refs:
             continue
 
+        raw_in_stock = entry.get("inStock")
         product = Product(
             ref=ref,
             title=str(entry.get("name") or ""),
             price=price,
             seller=str(entry.get("sellerName") or ""),
             url=str(entry.get("itemUrl") or ""),
+            rating=_parse_rating(entry.get("ratingScore")),
+            review_count=_parse_review_count(entry.get("review")),
+            sold_count=_parse_sold_count(entry.get("itemSoldCntShow")),
+            ships_from=_parse_short_text(entry.get("location")),
+            in_stock=raw_in_stock if isinstance(raw_in_stock, bool) else None,
+            original_price=_parse_original_price(entry, price),
+            discount_pct=_parse_discount_pct(entry.get("discount")),
+            brand=_parse_brand(entry.get("brandName")),
+            store_badge=_parse_store_badge(entry.get("icons")),
+            has_variants=_has_variants(entry),
         )
         if not product.title:
             continue

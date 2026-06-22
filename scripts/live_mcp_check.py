@@ -77,14 +77,35 @@ async def main() -> int:
                 search_data = _extract_json_payload(search_res)
                 results = search_data.get("results", [])
                 print(f"Search status: {search_data.get('status')} ({len(results)} results)")
+                required_fields = (
+                    "rating",
+                    "review_count",
+                    "sold_count",
+                    "ships_from",
+                    "in_stock",
+                    "original_price_sgd",
+                    "discount_pct",
+                    "brand",
+                    "store_badge",
+                    "has_variants",
+                )
                 for item in results[:3]:
                     print(
-                        f"  - {item['product_ref']} | S${item['price_sgd']} | "
-                        f"{item['title'][:70]}"
+                        f"  - {item['product_ref']} | S${item['price_sgd']}"
+                        f" (orig={item.get('original_price_sgd')}, disc={item.get('discount_pct')}%)"
+                        f" | badge={item.get('store_badge')} | brand={item.get('brand')}"
+                        f" | rating={item.get('rating')} ({item.get('review_count')} rev,"
+                        f" {item.get('sold_count')} sold) | from={item.get('ships_from')}"
+                        f" | stock={item.get('in_stock')} | variants={item.get('has_variants')}"
+                        f" | {item['title'][:50]}"
                     )
 
                 if search_data.get("status") != "ok" or not results:
                     print("FAIL: search returned no Lazada products", file=sys.stderr)
+                    return 1
+                missing = [field for field in required_fields if field not in results[0]]
+                if missing:
+                    print(f"FAIL: search result missing fields: {missing}", file=sys.stderr)
                     return 1
 
                 first_ref = results[0]["product_ref"]

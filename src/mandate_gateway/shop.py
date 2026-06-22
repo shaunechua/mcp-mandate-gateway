@@ -102,7 +102,25 @@ class Shop:
                     "title": product.title,
                     "price_sgd": format_sgd(product.price),
                     "price_cents": int(product.price),
+                    "original_price_sgd": (
+                        format_sgd(product.original_price)
+                        if product.original_price is not None
+                        else None
+                    ),
+                    "discount_pct": product.discount_pct,
                     "seller": product.seller,
+                    "brand": product.brand,
+                    "store_badge": (
+                        product.store_badge.value
+                        if product.store_badge is not None
+                        else None
+                    ),
+                    "rating": product.rating,
+                    "review_count": product.review_count,
+                    "sold_count": product.sold_count,
+                    "ships_from": product.ships_from,
+                    "in_stock": product.in_stock,
+                    "has_variants": product.has_variants,
                     "url": product.url,
                 }
                 for product in sliced

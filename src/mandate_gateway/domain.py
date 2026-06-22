@@ -6,6 +6,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from enum import StrEnum
+import math
 import os
 from pathlib import Path
 import re
@@ -19,6 +20,7 @@ XSGD_UNITS_PER_CENT = 10_000
 MIN_CARD_CENTS = Cents(500)
 MAX_CARD_CENTS = Cents(3000)
 MAX_MERCHANT_TEXT_LENGTH = 160
+MAX_SHORT_MERCHANT_TEXT_LENGTH = 60
 
 _PRODUCT_REF_RE = re.compile(
     r"^(?P<merchant>[a-z]+):(?P<item_id>[0-9]+)(?::(?P<variant_id>[0-9]+))?\Z"
@@ -38,6 +40,14 @@ _ZERO_WIDTH_CODEPOINTS = frozenset({
 
 class MerchantId(StrEnum):
     LAZADA = "lazada"
+
+
+class StoreBadge(StrEnum):
+    LAZMALL = "lazmall"
+    REDMART = "redmart"
+    CHOICE = "choice"
+    LAZPICK = "lazpick"
+    TAOFASHION = "taofashion"
 
 
 def resolve_state_dir(override: Path | None = None) -> Path:
@@ -163,13 +173,72 @@ class Product:
     price: Cents
     seller: str
     url: str = ""
+    rating: float | None = None
+    review_count: int | None = None
+    sold_count: int | None = None
+    ships_from: str | None = None
+    in_stock: bool | None = None
+    original_price: Cents | None = None
+    discount_pct: int | None = None
+    brand: str | None = None
+    store_badge: StoreBadge | None = None
+    has_variants: bool = False
 
     def __post_init__(self) -> None:
         if int(self.price) < 0:
             raise ValueError(f"Product price cannot be negative: {self.price!r}")
+        if self.rating is not None and (
+            isinstance(self.rating, bool)
+            or not math.isfinite(self.rating)
+            or not (0.0 <= self.rating <= 5.0)
+        ):
+            raise ValueError(f"Product rating must be between 0 and 5: {self.rating!r}")
+        if self.review_count is not None and (
+            isinstance(self.review_count, bool) or self.review_count < 0
+        ):
+            raise ValueError(f"Product review_count cannot be negative: {self.review_count!r}")
+        if self.sold_count is not None and (
+            isinstance(self.sold_count, bool) or self.sold_count < 0
+        ):
+            raise ValueError(f"Product sold_count cannot be negative: {self.sold_count!r}")
+        if self.in_stock is not None and not isinstance(self.in_stock, bool):
+            raise ValueError(f"Product in_stock must be a bool: {self.in_stock!r}")
+        if self.original_price is not None and int(self.original_price) <= int(self.price):
+            raise ValueError(
+                f"Product original_price must exceed price: {self.original_price!r} <= {self.price!r}"
+            )
+        if self.discount_pct is not None and (
+            isinstance(self.discount_pct, bool) or not (1 <= self.discount_pct <= 99)
+        ):
+            raise ValueError(
+                f"Product discount_pct must be between 1 and 99: {self.discount_pct!r}"
+            )
+        if self.store_badge is not None and not isinstance(self.store_badge, StoreBadge):
+            raise ValueError(f"Unsupported store_badge: {self.store_badge!r}")
+        if not isinstance(self.has_variants, bool):
+            raise ValueError(f"Product has_variants must be a bool: {self.has_variants!r}")
+
         object.__setattr__(self, "title", sanitize_merchant_text(self.title))
         object.__setattr__(self, "seller", sanitize_merchant_text(self.seller))
         object.__setattr__(self, "url", self.ref.url())
+        if self.rating is not None:
+            object.__setattr__(self, "rating", round(float(self.rating), 2))
+        if self.ships_from is not None:
+            cleaned_ships = sanitize_merchant_text(
+                self.ships_from, max_length=MAX_SHORT_MERCHANT_TEXT_LENGTH
+            )
+            object.__setattr__(self, "ships_from", cleaned_ships or None)
+        if self.brand is not None:
+            cleaned_brand = sanitize_merchant_text(
+                self.brand, max_length=MAX_SHORT_MERCHANT_TEXT_LENGTH
+            )
+            object.__setattr__(
+                self,
+                "brand",
+                None
+                if (not cleaned_brand or cleaned_brand.lower() == "no brand")
+                else cleaned_brand,
+            )
 
 
 @dataclass(frozen=True)

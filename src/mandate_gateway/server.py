@@ -109,7 +109,7 @@ def create_server(
         max_price_sgd: float | None = None,
         limit: int = 10,
     ) -> dict[str, Any]:
-        """Search Lazada SG products without side effects. Returns sanitized titles, refs, and SGD prices."""
+        """Search Lazada SG products without side effects. Returns product_ref, sanitized title, price_sgd, original_price_sgd, discount_pct, seller, brand, store_badge, rating, review_count, sold_count, ships_from, in_stock, has_variants, and url."""
         max_price = None
         if max_price_sgd is not None:
             max_price = sgd_to_cents(max_price_sgd)
