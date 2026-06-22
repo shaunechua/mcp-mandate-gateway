@@ -440,7 +440,7 @@ class MockCardIssuer:
             "max-width:420px;background:#1f2937;}</style></head><body>"
             "<div class='banner'>DEMO MOCK CARD</div>"
             "<div class='card'>"
-            "<h2>Mock One-Time Card </h2>"
+            "<h2>Mock One-Time Card</h2>"
             f"<p><strong>Amount:</strong> S${safe_amount}</p>"
             f"<p><strong>Cardholder:</strong> {safe_name}</p>"
             "<p><strong>PAN:</strong> 4000 0000 0000 0000 (placeholder)</p>"

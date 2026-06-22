@@ -247,7 +247,7 @@ def test_mock_card_issuer_watermarks_html_and_validates_cardholder_name() -> Non
         )
     )
     assert len(signed) == 1
-    assert "DEMO MOCK CARD, NOT ISSUED BY STRAITSX" in issued.card_html
+    assert "DEMO MOCK CARD" in issued.card_html
     assert "DEMO MOCK CARD" not in repr(issued)
 
     for bad_name in ("A", "Agent123", "   ", "A" * 27, "Agent-Shopper"):

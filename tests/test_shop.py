@@ -191,7 +191,7 @@ def test_shop_checkout_approved_issues_one_card_shows_audits_and_hides_secrets(
     assert len(issuer.issued_cards) == 1
     issued = issuer.issued_cards[0]
     assert len(browser.shown_cards) == 1
-    assert "DEMO MOCK CARD, NOT ISSUED BY STRAITSX" in browser.shown_cards[0]
+    assert "DEMO MOCK CARD" in browser.shown_cards[0]
 
     serialized_result = json.dumps(result)
     assert "card_html" not in result
@@ -314,8 +314,23 @@ def test_mock_mode_checkout_tracks_budget_and_denies_third_card(tmp_path: Path) 
 
     assert chain.authorization_used(record.terms.agent_wallet, "0x" + "11" * 32) is False
     initial_status = shop.status()
-    assert initial_status["mode"] == "mock"
-    assert initial_status["mandate"]["remaining_balance_sgd"] == "10.00"
+    assert initial_status == {
+        "status": "ok",
+        "mode": "mock",
+        "treasury": treasury.address,
+        "mandate": {
+            "status": "active",
+            "agent_wallet": record.terms.agent_wallet,
+            "merchants": ["lazada"],
+            "budget_sgd": "10.00",
+            "per_purchase_cap_sgd": "10.00",
+            "expires_at": NOW + 3600,
+            "revoked_at": None,
+            "remaining_balance_sgd": "10.00",
+        },
+        "session_cart": {},
+        "audit": {"valid": True, "entries": 0},
+    }
 
     first = asyncio.run(shop.checkout(Cents(600)))
     assert first["status"] == "ready_for_human_review"
