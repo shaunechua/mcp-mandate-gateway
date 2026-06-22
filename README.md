@@ -4,57 +4,27 @@ Mandate Gateway is an MCP stdio server that lets an AI agent search, add to cart
 
 ## Architecture
 
-The sequence below follows one purchase from mandate creation to revocation. The agent only sees tool results; private keys and card details stay inside the gateway and the browser.
+The main flow between the four actors described in [Trust model](#trust-model):
 
 ```mermaid
 sequenceDiagram
-    autonumber
     actor Shopper
-    participant CLI as mandate-gateway CLI
-    participant Agent as MCP host agent
-    participant GW as mandate-gateway serve
-    participant Edge as Edge + Lazada SG
-    participant SX as StraitsX card API
-    participant Fuji as Avalanche Fuji
+    participant Agent as Agent (MCP host)
+    participant Gateway as Mandate Gateway
+    participant Lazada as Lazada SG
 
-    Shopper->>CLI: mandate create --budget --per-purchase --ttl-hours
-    CLI->>CLI: Generate agent wallet, sign EIP-712 mandate with treasury key
-    CLI->>Fuji: Transfer XSGD budget from treasury to agent wallet
-
-    Shopper->>Agent: Shopping request with a price limit
-    Agent->>GW: search(query, max_price_sgd)
-    GW->>Edge: Type query, read the results JSON the page loads
-    GW-->>Agent: Sanitized titles, SGD prices, product_ref values
-    Agent->>GW: add_to_cart(product_ref, qty)
-    GW->>Edge: Open product page, click Add to Cart
-    GW-->>Agent: Added, or human_action_required (login)
-
-    Agent->>GW: checkout(confirm_under_sgd)
-    GW->>GW: Verify mandate signature against MANDATE_GATEWAY_TREASURY
-    GW->>GW: Reconcile unsettled payments from the audit log
-    GW->>Edge: Select agent-added cart items, open checkout, read grand total
-    GW->>Fuji: Read agent wallet XSGD balance
-    GW->>GW: Policy check (expiry, merchant, caps, confirm_under, balance)
-    alt Policy denies
-        GW-->>Agent: denied with a reason code
-    else Policy approves
-        GW->>SX: POST issue_card
-        SX-->>GW: HTTP 402 with PAYMENT-REQUIRED challenge
-        GW->>GW: Sign EIP-3009 transfer with agent wallet key
-        GW->>SX: POST issue_card with PAYMENT-SIGNATURE
-        SX->>Fuji: Settle XSGD payment
-        SX-->>GW: card_html, settlement_tx
-        GW->>Edge: Show card_html in a new blank tab
-        GW-->>Agent: ready_for_human_review (no card details)
-        Shopper->>Edge: Review order and card, click Place Order
-    end
-    Note over GW: Each decision and payment step is appended to the hash-chained audit.jsonl
-
-    Shopper->>CLI: mandate revoke
-    CLI->>Fuji: Sweep remaining XSGD back to treasury (EIP-3009)
+    Shopper->>Gateway: Sign and fund a spending mandate (CLI)
+    Shopper->>Agent: Ask it to shop
+    Agent->>Gateway: search, add_to_cart
+    Gateway->>Lazada: Search and add items in headed Edge
+    Gateway-->>Agent: Sanitized results
+    Agent->>Gateway: checkout
+    Gateway->>Lazada: Open checkout and read the total
+    Gateway->>Gateway: Check policy and issue a StraitsX card
+    Gateway->>Lazada: Show the card in a new browser tab
+    Gateway-->>Agent: ready_for_human_review
+    Shopper->>Lazada: Review the order and click Place Order
 ```
-
-In `mock` mode, `serve` replaces the StraitsX card issuance and the Fuji balance read with local mocks (see [Mock mode](#mock-mode)).
 
 ## Trust model
 
@@ -105,7 +75,13 @@ If your treasury wallet has `0` Fuji AVAX, on-chain ERC-20 `transfer` and EIP-30
 
 ### Register the MCP server
 
-`.mcp.json` registers only `mandate-gateway serve` for Copilot CLI and Claude Code, and passes only the public treasury address through `MANDATE_GATEWAY_TREASURY`. Update that value if you use a different treasury address.
+Copy the example config to `.mcp.json`.
+
+```powershell
+Copy-Item .mcp.json.example .mcp.json
+```
+
+The config registers only `mandate-gateway serve` for Copilot CLI and Claude Code, and passes only the public treasury address through `MANDATE_GATEWAY_TREASURY`. Set that value to your treasury address, and set `MANDATE_GATEWAY_MODE` to `live` or `mock` (see [Mock mode](#mock-mode)).
 
 `.mcp.json` is a workspace config, so each host loads the server only after you trust this repository:
 
@@ -187,5 +163,5 @@ uv run python scripts/live_mcp_check.py
 - StraitsX sandbox cards are issued on Avalanche Fuji testnet and cannot pay real merchants.
 - Only Lazada SG (`MerchantId.LAZADA`) is supported.
 - Live card issuance requires outbound TCP 443 access to `card.straitsx.ai`.
-- Headed Microsoft Edge is required because headless Edge is blocked by policy on the target machine.
+- Headed browser to avoid getting flagged.
 - Post-login Lazada cart item selection and checkout order-summary total selectors remain unverified until an operator logs in and rehearses checkout.
