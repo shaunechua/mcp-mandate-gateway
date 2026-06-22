@@ -249,6 +249,24 @@ class Added:
 
 
 @dataclass(frozen=True)
+class QuantityNotAllowed:
+    ref: ProductRef
+    requested: int
+    min_qty: int | None
+    max_qty: int | None
+
+    def __post_init__(self) -> None:
+        if self.min_qty is None and self.max_qty is None:
+            raise ValueError("QuantityNotAllowed requires at least one of min_qty or max_qty")
+        below_min = self.min_qty is not None and self.requested < self.min_qty
+        above_max = self.max_qty is not None and self.requested > self.max_qty
+        if not (below_min or above_max):
+            raise ValueError(
+                f"Requested qty {self.requested} is within [{self.min_qty}, {self.max_qty}]"
+            )
+
+
+@dataclass(frozen=True)
 class HumanActionRequired:
     reason: Literal["login", "captcha"]
     hint: str
@@ -265,5 +283,5 @@ class CheckoutBlocked:
     detail: str
 
 
-type AddResult = Added | HumanActionRequired
+type AddResult = Added | QuantityNotAllowed | HumanActionRequired
 type CheckoutResult = CheckoutOpened | HumanActionRequired | CheckoutBlocked

@@ -22,6 +22,7 @@ from mandate_gateway.domain import (
     MerchantId,
     Product,
     ProductRef,
+    QuantityNotAllowed,
     StoreBadge,
 )
 from mandate_gateway.fuji import MockChain
@@ -74,10 +75,12 @@ class FakeMerchant:
         checkout_result: CheckoutResult,
         *,
         add_confirmed: bool = True,
+        add_result: AddResult | None = None,
         search_results: list[Product] | None = None,
     ) -> None:
         self.checkout_result = checkout_result
         self.add_confirmed = add_confirmed
+        self.add_result = add_result
         self.search_results = search_results or []
         self.expected_seen: list[list[tuple[ProductRef, int]]] = []
 
@@ -90,6 +93,8 @@ class FakeMerchant:
         return list(self.search_results)
 
     async def add_to_cart(self, page: Any, ref: ProductRef, qty: int) -> AddResult:
+        if self.add_result is not None:
+            return self.add_result
         return Added(ref=ref, qty=qty, confirmed=self.add_confirmed)
 
     async def open_checkout(
@@ -380,6 +385,47 @@ def test_shop_search_returns_typed_product_fields(tmp_path: Path) -> None:
             "url": "https://www.lazada.sg/products/pdp-i301150804-s527232410.html",
         }
     ]
+
+
+def test_shop_add_to_cart_reports_quantity_not_allowed_without_recording_cart_entry(
+    tmp_path: Path,
+) -> None:
+    treasury_addr, _ = _setup_mandate(tmp_path)
+    ref = ProductRef(MerchantId.LAZADA, "301150804", "527232410")
+    merchant = FakeMerchant(
+        CheckoutOpened(total=Cents(500)),
+        add_result=QuantityNotAllowed(ref=ref, requested=1, min_qty=2, max_qty=5),
+    )
+    shop = Shop(
+        state_dir=tmp_path,
+        treasury_address=treasury_addr,
+        browser=FakeBrowser(),
+        chain=FakeChain(),
+        issuer=CountingMockIssuer(),
+        merchants={MerchantId.LAZADA: merchant},
+        clock=lambda: NOW,
+    )
+
+    result = asyncio.run(shop.add_to_cart(ref, qty=1))
+    assert result == {
+        "status": "quantity_not_allowed",
+        "merchant": "lazada",
+        "product_ref": "lazada:301150804:527232410",
+        "requested": 1,
+        "min_qty": 2,
+        "max_qty": 5,
+    }
+    assert shop.status()["session_cart"] == {}
+
+    audit = AuditLog(tmp_path / "audit.jsonl")
+    assert isinstance(audit.verify(), AuditValid)
+    entries = audit.read_entries()
+    assert len(entries) == 1
+    assert entries[0].kind == "add_to_cart_rejected"
+    assert entries[0].data["reason"] == "quantity_not_allowed"
+    assert entries[0].data["min_qty"] == 2
+    assert entries[0].data["max_qty"] == 5
+    assert entries[0].data["requested"] == 1
 
 
 def test_shop_add_to_cart_reports_unconfirmed_with_checkout_verification_note(

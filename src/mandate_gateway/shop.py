@@ -19,6 +19,7 @@ from mandate_gateway.domain import (
     HumanActionRequired,
     MerchantId,
     ProductRef,
+    QuantityNotAllowed,
     format_sgd,
 )
 from mandate_gateway.fuji import ChainClient
@@ -159,6 +160,29 @@ class Shop:
                         "checkout verifies the cart contents before issuing a card."
                     )
                 return output
+            case QuantityNotAllowed(
+                ref=rejected_ref,
+                requested=requested,
+                min_qty=min_qty,
+                max_qty=max_qty,
+            ):
+                self._audit.append(
+                    "add_to_cart_rejected",
+                    merchant=rejected_ref.merchant.value,
+                    product_ref=rejected_ref.encode(),
+                    reason="quantity_not_allowed",
+                    requested=requested,
+                    min_qty=min_qty,
+                    max_qty=max_qty,
+                )
+                return {
+                    "status": "quantity_not_allowed",
+                    "merchant": rejected_ref.merchant.value,
+                    "product_ref": rejected_ref.encode(),
+                    "requested": requested,
+                    "min_qty": min_qty,
+                    "max_qty": max_qty,
+                }
             case HumanActionRequired(reason=reason, hint=hint):
                 return {
                     "status": "human_action_required",

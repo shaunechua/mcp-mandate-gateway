@@ -26,6 +26,7 @@ from mandate_gateway.domain import (
     MerchantId,
     Product,
     ProductRef,
+    QuantityNotAllowed,
     StoreBadge,
     sanitize_merchant_text,
 )
@@ -120,6 +121,17 @@ _CART_SUCCESS_SELECTORS = (
     'button:has-text("Go to Cart")',
     ".cart-message-text",
 )
+
+_PDP_QUANTITY_LIMIT_JS = """(skuId) => {
+    const skuInfos = window.__moduleData__?.data?.root?.fields?.skuInfos;
+    const targetLimit = (skuId && skuInfos && skuInfos[skuId]?.quantity?.limit) || null;
+    const defaultLimit = (skuInfos && skuInfos["0"]?.quantity?.limit) || null;
+    const input = document.querySelector('.next-number-picker input');
+    const pickerLimit = input
+        ? { min: input.getAttribute('min'), max: input.getAttribute('max') }
+        : null;
+    return { targetLimit, defaultLimit, pickerLimit };
+}"""
 
 # Selectors below require a logged-in Lazada SG session and remain unverified
 # until the operator login rehearsal in criterion 5.
@@ -430,6 +442,51 @@ async def _human_action(page: Page, step: str) -> HumanActionRequired | None:
     return None
 
 
+def _parse_positive_int(raw: Any) -> int | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, int):
+        return raw if raw >= 1 else None
+    text = str(raw).strip()
+    if not _DIGITS_RE.match(text):
+        return None
+    value = int(text)
+    return value if value >= 1 else None
+
+
+def _extract_bounds(raw: Any) -> tuple[int | None, int | None] | None:
+    if not isinstance(raw, Mapping):
+        return None
+    min_qty = _parse_positive_int(raw.get("min"))
+    max_qty = _parse_positive_int(raw.get("max"))
+    if min_qty is None and max_qty is None:
+        return None
+    if min_qty is not None and max_qty is not None and min_qty > max_qty:
+        return None
+    return (min_qty, max_qty)
+
+
+def parse_quantity_limit(raw: Any) -> tuple[int | None, int | None]:
+    if not isinstance(raw, Mapping):
+        return (None, None)
+    for key in ("targetLimit", "defaultLimit", "pickerLimit"):
+        bounds = _extract_bounds(raw.get(key))
+        if bounds is not None:
+            return bounds
+    return (None, None)
+
+
+async def _read_pdp_quantity_limit(
+    page: Page,
+    sku_id: str | None,
+) -> tuple[int | None, int | None]:
+    try:
+        raw = await page.evaluate(_PDP_QUANTITY_LIMIT_JS, sku_id)
+    except Exception:
+        return (None, None)
+    return parse_quantity_limit(raw)
+
+
 async def _set_pdp_quantity(page: Page, qty: int) -> None:
     if qty <= 1:
         return
@@ -526,6 +583,15 @@ class LazadaMerchant:
 
         if (action := await _human_action(page, "add_to_cart")) is not None:
             return action
+
+        min_qty, max_qty = await _read_pdp_quantity_limit(page, ref.variant_id)
+        if (min_qty is not None and qty < min_qty) or (max_qty is not None and qty > max_qty):
+            return QuantityNotAllowed(
+                ref=ref,
+                requested=qty,
+                min_qty=min_qty,
+                max_qty=max_qty,
+            )
 
         if qty > 1:
             await _set_pdp_quantity(page, qty)

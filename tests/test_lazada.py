@@ -18,6 +18,7 @@ from mandate_gateway.domain import (
     HumanActionRequired,
     MerchantId,
     ProductRef,
+    QuantityNotAllowed,
     StoreBadge,
 )
 from mandate_gateway.merchants import _interact
@@ -285,22 +286,33 @@ class _FakeSearchPage:
 
 
 class _FakeAddToCartPage:
-    def __init__(self, *, show_success_after_click: bool) -> None:
+    def __init__(
+        self,
+        *,
+        show_success_after_click: bool,
+        qty_limit_payload: dict[str, Any] | None = None,
+    ) -> None:
         self.url = "https://www.lazada.sg/"
         self._show_success_after_click = show_success_after_click
-        self._clicked = False
+        self._qty_limit_payload = qty_limit_payload
+        self.clicked = False
+        self.evaluated_sku_id: str | None = None
 
     async def goto(self, url: str, **_kwargs: Any) -> None:
         self.url = url
 
+    async def evaluate(self, _script: str, sku_id: str | None = None) -> Any:
+        self.evaluated_sku_id = sku_id
+        return self._qty_limit_payload
+
     def _handle_click(self) -> None:
-        self._clicked = True
+        self.clicked = True
 
     def locator(self, selector: str) -> _FakeLocator:
         if selector == 'button:has-text("Add to Cart")':
             return _FakeLocator(visible=True, on_click=self._handle_click)
         if selector == 'text="Added to cart"':
-            return _FakeLocator(visible=self._clicked and self._show_success_after_click)
+            return _FakeLocator(visible=self.clicked and self._show_success_after_click)
         return _FakeLocator(visible=False)
 
 
@@ -489,6 +501,52 @@ def test_add_to_cart_sets_confirmed_true_on_signal_and_false_on_timeout() -> Non
     timeout_page = _FakeAddToCartPage(show_success_after_click=False)
     timeout_result = asyncio.run(merchant.add_to_cart(timeout_page, ref, qty=1))
     assert timeout_result == Added(ref=ref, qty=1, confirmed=False)
+
+
+def test_add_to_cart_enforces_pdp_quantity_limits_with_fallbacks_and_skips_when_absent() -> None:
+    ref = ProductRef(MerchantId.LAZADA, "301150804", "527232410")
+    merchant = LazadaMerchant(confirm_timeout_s=0.05)
+
+    below_min_page = _FakeAddToCartPage(
+        show_success_after_click=True,
+        qty_limit_payload={"targetLimit": {"min": 2, "max": 5}, "defaultLimit": None, "pickerLimit": None},
+    )
+    below_min = asyncio.run(merchant.add_to_cart(below_min_page, ref, qty=1))
+    assert below_min == QuantityNotAllowed(ref=ref, requested=1, min_qty=2, max_qty=5)
+    assert below_min_page.clicked is False
+    assert below_min_page.evaluated_sku_id == "527232410"
+
+    default_fallback_page = _FakeAddToCartPage(
+        show_success_after_click=True,
+        qty_limit_payload={"targetLimit": None, "defaultLimit": {"min": 1, "max": 3}, "pickerLimit": None},
+    )
+    above_max = asyncio.run(merchant.add_to_cart(default_fallback_page, ref, qty=4))
+    assert above_max == QuantityNotAllowed(ref=ref, requested=4, min_qty=1, max_qty=3)
+    assert default_fallback_page.clicked is False
+
+    picker_fallback_page = _FakeAddToCartPage(
+        show_success_after_click=True,
+        qty_limit_payload={"targetLimit": None, "defaultLimit": None, "pickerLimit": {"min": "2", "max": "5"}},
+    )
+    picker_rejected = asyncio.run(merchant.add_to_cart(picker_fallback_page, ref, qty=1))
+    assert picker_rejected == QuantityNotAllowed(ref=ref, requested=1, min_qty=2, max_qty=5)
+    assert picker_fallback_page.clicked is False
+
+    redmart_page = _FakeAddToCartPage(
+        show_success_after_click=True,
+        qty_limit_payload={"targetLimit": None, "defaultLimit": None, "pickerLimit": None},
+    )
+    redmart_added = asyncio.run(merchant.add_to_cart(redmart_page, ref, qty=1))
+    assert redmart_added == Added(ref=ref, qty=1, confirmed=True)
+    assert redmart_page.clicked is True
+
+    in_range_page = _FakeAddToCartPage(
+        show_success_after_click=True,
+        qty_limit_payload={"targetLimit": {"min": 1, "max": 5}, "defaultLimit": None, "pickerLimit": None},
+    )
+    in_range_added = asyncio.run(merchant.add_to_cart(in_range_page, ref, qty=1))
+    assert in_range_added == Added(ref=ref, qty=1, confirmed=True)
+    assert in_range_page.clicked is True
 
 
 NUTS = ProductRef(MerchantId.LAZADA, "13819554517", "124824914897")

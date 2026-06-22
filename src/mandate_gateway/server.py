@@ -119,7 +119,7 @@ def create_server(
 
     @server.tool()
     async def add_to_cart(product_ref: str, qty: int = 1) -> dict[str, Any]:
-        """Add an exact product ref (for example lazada:301150804:527232410) and quantity (1..10) to cart."""
+        """Add an exact product ref (for example lazada:301150804:527232410) and quantity (1..10) to cart. Returns status 'added', 'quantity_not_allowed' (with min_qty, max_qty, requested when the listing enforces a quantity limit), or 'human_action_required'."""
         ref = ProductRef.decode(product_ref)
         return await shop.add_to_cart(ref, qty=qty)
 
