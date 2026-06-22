@@ -56,6 +56,24 @@ def _cmd_new_wallet() -> int:
     return 0
 
 
+def _sweep_revoked_wallets(treasury_key: str, fuji: FujiClient, audit: AuditLog) -> list[str]:
+    treasury = normalize_address(Account.from_key(treasury_key).address)
+    failures: list[str] = []
+    for rec in list_mandates(resolve_state_dir()):
+        if rec.state.revoked_at is None or rec.terms.treasury != treasury:
+            continue
+        try:
+            tx_hash = fuji.sweep_xsgd(rec.state.agent_private_key, treasury_key)
+        except FujiError as exc:
+            failures.append(f"Sweeping {rec.terms.agent_wallet} failed: {exc}")
+            continue
+        if tx_hash is None:
+            continue
+        audit.append("mandate_swept", agent_wallet=rec.terms.agent_wallet, treasury=treasury, tx=tx_hash)
+        print(f"Swept remaining XSGD from {rec.terms.agent_wallet} back to treasury {treasury}: {tx_hash}")
+    return failures
+
+
 def _cmd_mandate_create(args: argparse.Namespace) -> int:
     treasury_key = _require_treasury_key()
     state_dir = resolve_state_dir()
@@ -99,6 +117,8 @@ def _cmd_mandate_create(args: argparse.Namespace) -> int:
     print(f"Expires at (unix): {record.terms.expires_at}")
 
     fuji = FujiClient()
+    for failure in _sweep_revoked_wallets(treasury_key, fuji, audit):
+        print(f"WARNING: {failure}", file=sys.stderr)
     try:
         tx_hash = fuji.transfer_xsgd(treasury_key, record.terms.agent_wallet, record.terms.budget)
     except FujiError as exc:
@@ -176,28 +196,13 @@ def _cmd_mandate_revoke() -> int:
             f"{updated.state.revoked_at}; retrying XSGD sweep."
         )
 
-    fuji = FujiClient()
-    try:
-        tx_hash = fuji.sweep_xsgd(updated.state.agent_private_key, treasury_key)
-    except FujiError as exc:
-        print(
-            f"Mandate is revoked, but sweeping {updated.terms.agent_wallet} failed: {exc}",
-            file=sys.stderr,
-        )
+    failures = _sweep_revoked_wallets(treasury_key, FujiClient(), audit)
+    for failure in failures:
+        print(failure, file=sys.stderr)
+    if failures:
         print("Re-run 'mandate-gateway mandate revoke' once the treasury wallet has Fuji AVAX.")
         return 1
-
-    if tx_hash is None:
-        print(f"Agent wallet {updated.terms.agent_wallet} has 0 XSGD; nothing to sweep.")
-        return 0
-
-    audit.append(
-        "mandate_swept",
-        agent_wallet=updated.terms.agent_wallet,
-        treasury=updated.terms.treasury,
-        tx=tx_hash,
-    )
-    print(f"Swept remaining XSGD back to treasury {updated.terms.treasury}: {tx_hash}")
+    return 0
     return 0
 
 
@@ -321,7 +326,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     mandate_sub.add_parser("show", help="Show stored mandates and balances.")
-    mandate_sub.add_parser("revoke", help="Revoke the active mandate and sweep remaining XSGD to treasury.")
+    mandate_sub.add_parser("revoke", help="Revoke the active mandate and sweep XSGD from every revoked wallet to treasury.")
 
     sub.add_parser("status", help="Show treasury, active mandate, and audit chain status.")
 
