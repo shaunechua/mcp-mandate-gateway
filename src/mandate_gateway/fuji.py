@@ -31,11 +31,9 @@ STRAITSX_SANDBOX_PAY_TO = "0x99a2B2962a6AC463FBe04664027Fdb3F68bd4Cc8"
 # Empirically verified on Avalanche Fuji via read-only eth_call dry run of
 # transferWithAuthorization (version="1" reverts "FiatTokenV2: invalid signature",
 # version="2" passes signature verification).
-XSGD_EIP712_DOMAIN_NAME = "XSGD"
-XSGD_EIP712_DOMAIN_VERSION = "2"
 XSGD_EIP712_DOMAIN: dict[str, Any] = {
-    "name": XSGD_EIP712_DOMAIN_NAME,
-    "version": XSGD_EIP712_DOMAIN_VERSION,
+    "name": "XSGD",
+    "version": "2",
     "chainId": FUJI_CHAIN_ID,
     "verifyingContract": XSGD_CONTRACT_ADDRESS,
 }

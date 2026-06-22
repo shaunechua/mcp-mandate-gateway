@@ -265,21 +265,6 @@ def list_mandates(state_dir: Path) -> list[MandateRecord]:
     return records
 
 
-def load_mandate_file(path: Path, *, expected_treasury: str) -> MandateRecord:
-    record = read_mandate_file(path)
-    verify_mandate(record.terms, record.state.signature, expected_treasury=expected_treasury)
-    return record
-
-
-def load_active_mandate(state_dir: Path, *, expected_treasury: str) -> MandateRecord | None:
-    non_revoked = [rec for rec in list_mandates(state_dir) if rec.state.revoked_at is None]
-    if not non_revoked:
-        return None
-    newest = non_revoked[0]
-    verify_mandate(newest.terms, newest.state.signature, expected_treasury=expected_treasury)
-    return newest
-
-
 def load_latest_mandate(state_dir: Path, *, expected_treasury: str) -> MandateRecord | None:
     records = list_mandates(state_dir)
     if not records:
@@ -297,8 +282,7 @@ def mark_mandate_revoked(
     revoked_at: int | None = None,
 ) -> MandateRecord:
     path = mandate_file_path(state_dir, agent_wallet)
-    raw = json.loads(path.read_text(encoding="utf-8"))
-    record = _deserialize_record(raw)
+    record = read_mandate_file(path)
     if record.state.revoked_at is not None:
         return record
     ts = int(time.time()) if revoked_at is None else revoked_at
@@ -342,7 +326,6 @@ def create_mandate(
         expires_at=expires_at,
         nonce="0x" + secrets.token_hex(32),
     )
-    validate_mandate_terms(terms)
     signature = sign_mandate(terms, treasury_private_key)
 
     revoked_records: list[MandateRecord] = []

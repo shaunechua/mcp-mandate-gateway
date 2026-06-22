@@ -15,7 +15,6 @@ from playwright.async_api import Page, Response
 from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 
 from mandate_gateway.domain import (
-    MAX_SHORT_MERCHANT_TEXT_LENGTH,
     AddResult,
     Added,
     Cents,
@@ -28,7 +27,6 @@ from mandate_gateway.domain import (
     ProductRef,
     QuantityNotAllowed,
     StoreBadge,
-    sanitize_merchant_text,
 )
 from mandate_gateway.merchants._interact import (
     any_visible,
@@ -50,35 +48,13 @@ _DISCOUNT_PCT_RE = re.compile(r"^\s*-?\s*([0-9]{1,2})\s*%(?:\s*off)?\s*\Z", re.I
 _PDP_LINK_IDS_RE = re.compile(r"[-/]i([0-9]+)(?:-s([0-9]+))?\.html", re.IGNORECASE)
 _EMPTY_CART_MARKERS = ("You haven't added anything here", "Your cart is empty")
 
-_STORE_BADGE_BY_BIZ_TYPE: dict[str, StoreBadge] = {
-    "lazmall": StoreBadge.LAZMALL,
-    "redmart": StoreBadge.REDMART,
-    "choice": StoreBadge.CHOICE,
-    "lazpick": StoreBadge.LAZPICK,
-    "taofashion": StoreBadge.TAOFASHION,
-}
-_STORE_BADGE_PRIORITY: tuple[StoreBadge, ...] = (
-    StoreBadge.LAZMALL,
-    StoreBadge.REDMART,
-    StoreBadge.CHOICE,
-    StoreBadge.LAZPICK,
-    StoreBadge.TAOFASHION,
-)
-
-_CAPTCHA_MARKERS = (
-    "punish",
-    "x5sec",
-    "baxia",
-    "_____tmd_____",
-    "rgv587_flag",
-)
-
 _URL_SUBSTRING_CAPTCHA_MARKERS = (
     "x5sec",
     "baxia",
     "_____tmd_____",
     "rgv587_flag",
 )
+_CAPTCHA_MARKERS = ("punish", *_URL_SUBSTRING_CAPTCHA_MARKERS)
 
 _SEARCH_INPUT_SELECTOR = 'input#q, input[name="q"]'
 
@@ -251,18 +227,8 @@ def _parse_discount_pct(raw: Any) -> int | None:
     return pct
 
 
-def _parse_short_text(raw: Any) -> str | None:
-    if not isinstance(raw, str):
-        return None
-    cleaned = sanitize_merchant_text(raw, max_length=MAX_SHORT_MERCHANT_TEXT_LENGTH)
-    return cleaned or None
-
-
-def _parse_brand(raw: Any) -> str | None:
-    cleaned = _parse_short_text(raw)
-    if cleaned is None or cleaned.lower() == "no brand":
-        return None
-    return cleaned
+def _str_or_none(raw: Any) -> str | None:
+    return raw if isinstance(raw, str) else None
 
 
 def _parse_original_price(entry: Mapping[str, Any], price: Cents) -> Cents | None:
@@ -277,20 +243,12 @@ def _parse_original_price(entry: Mapping[str, Any], price: Cents) -> Cents | Non
 def _parse_store_badge(raw_icons: Any) -> StoreBadge | None:
     if not isinstance(raw_icons, list):
         return None
-    matched: set[StoreBadge] = set()
-    for icon in raw_icons:
-        if not isinstance(icon, dict):
-            continue
-        biz_type = icon.get("bizType")
-        if not isinstance(biz_type, str):
-            continue
-        badge = _STORE_BADGE_BY_BIZ_TYPE.get(biz_type.strip().lower())
-        if badge is not None:
-            matched.add(badge)
-    for badge in _STORE_BADGE_PRIORITY:
-        if badge in matched:
-            return badge
-    return None
+    biz_types = {
+        icon["bizType"].strip().lower()
+        for icon in raw_icons
+        if isinstance(icon, dict) and isinstance(icon.get("bizType"), str)
+    }
+    return next((badge for badge in StoreBadge if badge.value in biz_types), None)
 
 
 def _has_variants(entry: Mapping[str, Any]) -> bool:
@@ -351,15 +309,14 @@ def parse_search(
             title=str(entry.get("name") or ""),
             price=price,
             seller=str(entry.get("sellerName") or ""),
-            url=str(entry.get("itemUrl") or ""),
             rating=_parse_rating(entry.get("ratingScore")),
             review_count=_parse_review_count(entry.get("review")),
             sold_count=_parse_sold_count(entry.get("itemSoldCntShow")),
-            ships_from=_parse_short_text(entry.get("location")),
+            ships_from=_str_or_none(entry.get("location")),
             in_stock=raw_in_stock if isinstance(raw_in_stock, bool) else None,
             original_price=_parse_original_price(entry, price),
             discount_pct=_parse_discount_pct(entry.get("discount")),
-            brand=_parse_brand(entry.get("brandName")),
+            brand=_str_or_none(entry.get("brandName")),
             store_badge=_parse_store_badge(entry.get("icons")),
             has_variants=_has_variants(entry),
         )
@@ -488,8 +445,6 @@ async def _read_pdp_quantity_limit(
 
 
 async def _set_pdp_quantity(page: Page, qty: int) -> None:
-    if qty <= 1:
-        return
     for selector in _QTY_INPUT_SELECTORS:
         locator = page.locator(selector).first
         try:
@@ -764,6 +719,4 @@ class LazadaMerchant:
                             candidate_texts.append(text)
                 except Exception:
                     continue
-        if not candidate_texts:
-            return None
         return parse_checkout_total_candidates(candidate_texts)

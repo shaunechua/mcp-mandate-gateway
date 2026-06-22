@@ -13,11 +13,10 @@ from mandate_gateway.mandate import (
     ActiveMandateExistsError,
     MandateVerificationError,
     create_mandate,
-    load_active_mandate,
     load_latest_mandate,
-    load_mandate_file,
     mandate_file_path,
     mark_mandate_revoked,
+    read_mandate_file,
 )
 from mandate_gateway.policy import Denied, authorize
 
@@ -36,16 +35,13 @@ def test_mandate_sign_and_verify_roundtrip(tmp_path: Path) -> None:
     )
     assert revoked == []
 
-    loaded = load_active_mandate(tmp_path, expected_treasury=treasury.address)
+    loaded = load_latest_mandate(tmp_path, expected_treasury=treasury.address)
     assert loaded is not None
     assert loaded.terms == record.terms
     assert loaded.state.signature == record.state.signature
     assert loaded.state.revoked_at is None
 
-    file_loaded = load_mandate_file(
-        mandate_file_path(tmp_path, record.terms.agent_wallet),
-        expected_treasury=treasury.address,
-    )
+    file_loaded = read_mandate_file(mandate_file_path(tmp_path, record.terms.agent_wallet))
     assert file_loaded.terms == record.terms
 
 
@@ -65,7 +61,7 @@ def test_mandate_edited_cap_fails_verification(tmp_path: Path) -> None:
     path.write_text(json.dumps(raw), encoding="utf-8")
 
     with pytest.raises(MandateVerificationError):
-        load_active_mandate(tmp_path, expected_treasury=treasury.address)
+        load_latest_mandate(tmp_path, expected_treasury=treasury.address)
 
 
 def test_mandate_wrong_anchor_fails_verification(tmp_path: Path) -> None:
@@ -81,7 +77,7 @@ def test_mandate_wrong_anchor_fails_verification(tmp_path: Path) -> None:
     )
 
     with pytest.raises(MandateVerificationError):
-        load_active_mandate(tmp_path, expected_treasury=other_anchor.address)
+        load_latest_mandate(tmp_path, expected_treasury=other_anchor.address)
 
 
 def test_revoked_mandate_is_reported_revoked_not_tampered(tmp_path: Path) -> None:
@@ -99,8 +95,6 @@ def test_revoked_mandate_is_reported_revoked_not_tampered(tmp_path: Path) -> Non
     second = mark_mandate_revoked(tmp_path, record.terms.agent_wallet, revoked_at=NOW + 100)
     assert first.state.revoked_at == NOW + 50
     assert second.state.revoked_at == NOW + 50
-
-    assert load_active_mandate(tmp_path, expected_treasury=treasury.address) is None
 
     latest = load_latest_mandate(tmp_path, expected_treasury=treasury.address)
     assert latest is not None
@@ -157,11 +151,11 @@ def test_create_with_active_mandate_refuses_and_replace_keeps_old_key_file(tmp_p
     assert old_path.exists()
     assert new_path.exists()
 
-    old_loaded = load_mandate_file(old_path, expected_treasury=treasury.address)
+    old_loaded = read_mandate_file(old_path)
     assert old_loaded.state.revoked_at is not None
     assert old_loaded.state.agent_private_key == first.state.agent_private_key
 
-    active = load_active_mandate(tmp_path, expected_treasury=treasury.address)
+    active = load_latest_mandate(tmp_path, expected_treasury=treasury.address)
     assert active is not None
     assert active.terms.agent_wallet == second.terms.agent_wallet
 

@@ -118,7 +118,7 @@ def sanitize_merchant_text(raw: str, *, max_length: int = MAX_MERCHANT_TEXT_LENG
             continue
         parts.append(ch)
     collapsed = _WHITESPACE_RE.sub(" ", "".join(parts)).strip()
-    return collapsed[:max_length]
+    return collapsed[:max_length].rstrip()
 
 
 @dataclass(frozen=True)
@@ -172,7 +172,6 @@ class Product:
     title: str
     price: Cents
     seller: str
-    url: str = ""
     rating: float | None = None
     review_count: int | None = None
     sold_count: int | None = None
@@ -220,7 +219,6 @@ class Product:
 
         object.__setattr__(self, "title", sanitize_merchant_text(self.title))
         object.__setattr__(self, "seller", sanitize_merchant_text(self.seller))
-        object.__setattr__(self, "url", self.ref.url())
         if self.rating is not None:
             object.__setattr__(self, "rating", round(float(self.rating), 2))
         if self.ships_from is not None:
@@ -239,6 +237,10 @@ class Product:
                 if (not cleaned_brand or cleaned_brand.lower() == "no brand")
                 else cleaned_brand,
             )
+
+    @property
+    def url(self) -> str:
+        return self.ref.url()
 
 
 @dataclass(frozen=True)

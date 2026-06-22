@@ -214,7 +214,7 @@ def test_product_ref_roundtrip_and_strict_decode() -> None:
             ProductRef.decode(bad)
 
 
-def test_product_sanitizes_text_and_rebuilds_url() -> None:
+def test_product_sanitizes_text_and_derives_url_from_ref() -> None:
     ref = ProductRef(MerchantId.LAZADA, "301150804", "527232410")
     raw_title = "  Roasted\u200b\x00\n\tChestnuts   " + ("x" * 200)
     product = Product(
@@ -222,7 +222,6 @@ def test_product_sanitizes_text_and_rebuilds_url() -> None:
         title=raw_title,
         price=sgd_to_cents("1.67"),
         seller="Good\u200d\x1b  Seller",
-        url="https://evil.example/phish",
     )
     assert len(product.title) == 160
     assert product.title.startswith("Roasted Chestnuts ")
@@ -230,3 +229,6 @@ def test_product_sanitizes_text_and_rebuilds_url() -> None:
     assert "\x00" not in product.title
     assert product.seller == "Good Seller"
     assert product.url == "https://www.lazada.sg/products/pdp-i301150804-s527232410.html"
+
+    cut_at_space = Product(ref=ref, title="x" * 159 + " tail", price=Cents(100), seller="s")
+    assert cut_at_space.title == "x" * 159
