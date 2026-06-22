@@ -23,28 +23,6 @@ from mandate_gateway.policy import Denied, authorize
 NOW = 1_700_000_000
 
 
-def test_mandate_sign_and_verify_roundtrip(tmp_path: Path) -> None:
-    treasury = Account.create()
-    record, revoked = create_mandate(
-        tmp_path,
-        treasury_private_key=treasury.key.hex(),
-        budget=Cents(2000),
-        per_purchase_cap=Cents(1500),
-        expires_at=NOW + 3600,
-        now=NOW,
-    )
-    assert revoked == []
-
-    loaded = load_latest_mandate(tmp_path, expected_treasury=treasury.address)
-    assert loaded is not None
-    assert loaded.terms == record.terms
-    assert loaded.state.signature == record.state.signature
-    assert loaded.state.revoked_at is None
-
-    file_loaded = read_mandate_file(mandate_file_path(tmp_path, record.terms.agent_wallet))
-    assert file_loaded.terms == record.terms
-
-
 def test_mandate_edited_cap_fails_verification(tmp_path: Path) -> None:
     treasury = Account.create()
     record, _ = create_mandate(

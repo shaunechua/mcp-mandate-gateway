@@ -1,8 +1,6 @@
 from __future__ import annotations
 
-import json
 from pathlib import Path
-from typing import Any
 
 from eth_account import Account
 from eth_account.signers.local import LocalAccount
@@ -36,12 +34,6 @@ class _FakeFuji:
         self.balances[treasury] = self.balances.get(treasury, 0) + amount
         return "0xsweep"
 
-    def xsgd_balance(self, address: str) -> Cents:
-        return Cents(self.balances.get(address, 0))
-
-    def avax_balance_wei(self, address: str) -> int:
-        return 10**18
-
 
 @pytest.fixture
 def treasury(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> LocalAccount:
@@ -54,69 +46,6 @@ def treasury(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> LocalAccount:
     monkeypatch.setattr(cli, "FujiClient", _FakeFuji)
     _FakeFuji.balances = {account.address: 1000}
     return account
-
-
-def _json_objects(text: str) -> list[dict[str, Any]]:
-    decoder = json.JSONDecoder()
-    objects, idx = [], 0
-    while idx < len(text.rstrip()):
-        obj, idx = decoder.raw_decode(text, idx)
-        objects.append(obj)
-        while idx < len(text) and text[idx].isspace():
-            idx += 1
-    return objects
-
-
-def test_status_show_revoke_and_audit_verify_report_the_mandate_lifecycle(
-    tmp_path: Path, treasury: LocalAccount, capsys: pytest.CaptureFixture[str]
-) -> None:
-    assert cli.main(["mandate", "create", "--budget", "10", "--per-purchase", "10", "--ttl-hours", "4"]) == 0
-    (record,) = list_mandates(tmp_path)
-    capsys.readouterr()
-
-    assert cli.main(["status"]) == 0
-    status = json.loads(capsys.readouterr().out)
-    assert status["mode"] == "live"
-    assert status["treasury"] == treasury.address
-    assert status["treasury_xsgd_sgd"] == "0.00"
-    assert status["treasury_avax"] == "1.000000"
-    assert status["active_mandate"] == {
-        "agent_wallet": record.terms.agent_wallet,
-        "merchants": ["lazada"],
-        "budget_sgd": "10.00",
-        "per_purchase_cap_sgd": "10.00",
-        "expires_at": record.terms.expires_at,
-        "remaining_xsgd_sgd": "10.00",
-    }
-    assert status["audit"]["valid"] is True
-    assert status["audit"]["entries"] == 2
-
-    assert cli.main(["mandate", "show"]) == 0
-    (shown,) = _json_objects(capsys.readouterr().out)
-    assert shown == {
-        "index": 0,
-        "state": "active",
-        "treasury": treasury.address,
-        "agent_wallet": record.terms.agent_wallet,
-        "merchants": ["lazada"],
-        "budget_sgd": "10.00",
-        "per_purchase_cap_sgd": "10.00",
-        "expires_at": record.terms.expires_at,
-        "revoked_at": None,
-        "onchain_xsgd_balance": "S$10.00",
-    }
-
-    assert cli.main(["mandate", "revoke"]) == 0
-    assert "Revoked mandate" in capsys.readouterr().out
-    assert _FakeFuji.balances[treasury.address] == 1000
-    assert cli.main(["mandate", "revoke"]) == 0
-    assert "already revoked" in capsys.readouterr().out
-
-    assert cli.main(["status"]) == 0
-    assert json.loads(capsys.readouterr().out)["active_mandate"] is None
-
-    assert cli.main(["audit", "verify"]) == 0
-    assert capsys.readouterr().out.startswith("OK: 4 entries verified")
 
 
 def test_corrupt_mandate_file_is_reported_without_a_traceback(

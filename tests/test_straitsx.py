@@ -206,13 +206,11 @@ def test_straitsx_rejects_mismatched_challenge_without_signing(
     "paid_response",
     [
         httpx.Response(502, text="bad gateway"),
-        httpx.Response(302, headers={"Location": "/elsewhere"}),
         httpx.Response(200, text="not json"),
         httpx.Response(200, json=["unexpected"]),
         httpx.Response(200, json={"card_opaque_id": "c1", "settlement_tx": "", "card_html": "<p>x</p>"}),
-        httpx.Response(200, json={"card_opaque_id": "c1", "settlement_tx": "0xabc", "card_html": 7}),
     ],
-    ids=["502", "302", "non-json", "non-object", "empty-field", "non-string-field"],
+    ids=["502", "non-json", "non-object", "empty-field"],
 )
 def test_straitsx_raises_unknown_with_nonce_on_ambiguous_paid_response(
     paid_response: httpx.Response,

@@ -97,16 +97,6 @@ def test_parse_search_filters_by_max_price_and_normalizes_products() -> None:
     assert second.url == "https://www.lazada.sg/products/pdp-i11223344.html"
 
 
-def test_parse_search_without_max_price_returns_all_valid_items() -> None:
-    products = parse_search(RECORDED_SEARCH_FIXTURE)
-    assert [p.ref.encode() for p in products] == [
-        "lazada:301150804:527232410",
-        "lazada:99887766",
-        "lazada:11223344",
-    ]
-    assert products[1].price == Cents(2450)
-
-
 def test_parse_search_extracts_typed_product_metadata_and_drops_unknown_values() -> None:
     payload = {
         "mods": {

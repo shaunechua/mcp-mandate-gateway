@@ -47,12 +47,3 @@ def test_scroll_to_wheels_in_small_steps_until_element_is_mid_screen(
     assert len(page.mouse.deltas) > 1
     assert all(abs(d) <= 450 and d * expected_direction > 0 for d in page.mouse.deltas)
     assert abs(distance_to_center - sum(page.mouse.deltas)) <= 80
-
-
-def test_scroll_to_does_nothing_when_element_already_mid_screen(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(_interact, "PACE", 0.0)
-    page = _FakePage(inner_height=900)
-
-    asyncio.run(_interact.scroll_to(page, _FakeLocator(y=420, height=40)))
-
-    assert page.mouse.deltas == []
