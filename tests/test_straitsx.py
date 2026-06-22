@@ -242,3 +242,27 @@ def test_straitsx_raises_unknown_with_nonce_on_ambiguous_paid_response(
     assert len(recorded) == 1
     assert exc_info.value.nonce == recorded[0][0]
     assert exc_info.value.valid_before == recorded[0][1]
+
+
+@pytest.mark.parametrize("bad_name", ["A", "Agent123", "   ", "A" * 27, "Agent-Shopper"])
+def test_straitsx_rejects_invalid_cardholder_name_before_signing(bad_name: str) -> None:
+    requests: list[httpx.Request] = []
+    signed: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(500)
+
+    issuer = StraitsXCardIssuer(transport=httpx.MockTransport(handler), clock=lambda: NOW)
+    with pytest.raises(CardIssueFailed):
+        asyncio.run(
+            issuer.issue_card(
+                agent_private_key=Account.create().key.hex(),
+                card_amount=Cents(500),
+                cardholder_name=bad_name,
+                on_signed=lambda nonce, valid_before: signed.append(nonce),
+            )
+        )
+
+    assert requests == []
+    assert signed == []
