@@ -229,6 +229,7 @@ class _FakeCartRow:
         self.href = href
         self.price_cents = price_cents
         self.checked = checked
+        self.blocked_by_captcha: Any = None
 
     @property
     def first(self) -> _FakeCartRow:
@@ -244,6 +245,9 @@ class _FakeCartRow:
         return self.checked
 
     async def click(self) -> None:
+        if self.blocked_by_captcha is not None:
+            self.blocked_by_captcha()
+            return
         self.checked = not self.checked
 
     async def evaluate_all(self, _script: str) -> list[str]:
@@ -264,11 +268,24 @@ class _FakeCartRows:
 class _FakeCartPage:
     """Lazada cart whose order total, like the real one, sums only the checked rows."""
 
-    def __init__(self, body_text: str, rows: list[_FakeCartRow]) -> None:
+    def __init__(
+        self,
+        body_text: str,
+        rows: list[_FakeCartRow],
+        *,
+        captcha_on_toggle: bool = False,
+    ) -> None:
         self.url = "https://www.lazada.sg/"
         self._body_text = body_text
         self._rows = rows
         self._total: str | None = None
+        self._captcha_shown = False
+        if captcha_on_toggle:
+            for row in rows:
+                row.blocked_by_captcha = self._show_captcha
+
+    def _show_captcha(self) -> None:
+        self._captcha_shown = True
 
     async def goto(self, url: str, **_kwargs: Any) -> None:
         self.url = url
@@ -286,6 +303,8 @@ class _FakeCartPage:
             return _FakeLocator(visible=True, on_click=self._proceed)
         if selector == ".checkout-order-total-fee" and self._total is not None:
             return _FakeText([self._total])
+        if selector == 'iframe[src*="punish"]' and self._captcha_shown:
+            return _FakeLocator(visible=True)
         return _FakeText([])
 
 
@@ -398,6 +417,23 @@ def test_open_checkout_selects_only_agent_added_rows_from_lazada_cart_links() ->
     blocked = asyncio.run(LazadaMerchant().open_checkout(unidentified, [(NUTS, 1)]))
     assert isinstance(blocked, CheckoutBlocked)
     assert blocked.reason == "unexpected_cart_items"
+
+
+def test_open_checkout_asks_for_human_when_cart_toggle_triggers_captcha() -> None:
+    page = _FakeCartPage(
+        "Cart (1)",
+        [
+            _FakeCartRow(
+                "https://www.lazada.sg//products/i13819554517-s124824914897.html?urlFlag=true",
+                215,
+                checked=False,
+            )
+        ],
+        captcha_on_toggle=True,
+    )
+    result = asyncio.run(LazadaMerchant().open_checkout(page, [(NUTS, 1)]))
+    assert isinstance(result, HumanActionRequired)
+    assert result.reason == "captcha"
 
 
 def test_open_checkout_reports_empty_cart_when_lazada_cart_is_empty() -> None:
