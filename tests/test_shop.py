@@ -25,6 +25,7 @@ from mandate_gateway.domain import (
 )
 from mandate_gateway.fuji import MockChain
 from mandate_gateway.mandate import create_mandate
+from mandate_gateway.merchants.lazada import LazadaMerchant
 from mandate_gateway.server import create_server, validate_serve_environment
 from mandate_gateway.shop import Shop
 from mandate_gateway.straitsx import CardIssueUnknown, IssuedCard, MockCardIssuer
@@ -343,6 +344,45 @@ def test_shop_add_to_cart_reports_unconfirmed_with_checkout_verification_note(
     assert "cart" in added["note"].lower()
 
 
+class AddOnlyLazada(LazadaMerchant):
+    async def add_to_cart(self, page: Any, ref: ProductRef, qty: int) -> AddResult:
+        return Added(ref=ref, qty=qty, confirmed=True)
+
+
+def test_clear_cart_forgets_agent_added_items_so_checkout_reports_empty_cart(
+    tmp_path: Path,
+) -> None:
+    treasury_addr, _ = _setup_mandate(tmp_path)
+    issuer = CountingMockIssuer()
+    shop = Shop(
+        state_dir=tmp_path,
+        treasury_address=treasury_addr,
+        browser=FakeBrowser(),
+        chain=FakeChain(),
+        issuer=issuer,
+        merchants={MerchantId.LAZADA: AddOnlyLazada()},
+        clock=lambda: NOW,
+    )
+
+    ref = ProductRef(MerchantId.LAZADA, "13819554517", "124824914897")
+    asyncio.run(shop.add_to_cart(ref, qty=1))
+    assert shop.status()["session_cart"] == {
+        "lazada": [{"product_ref": "lazada:13819554517:124824914897", "qty": 1}]
+    }
+
+    cleared = shop.clear_cart()
+    assert cleared["status"] == "cleared"
+    assert shop.status()["session_cart"] == {}
+
+    result = asyncio.run(shop.checkout(Cents(1000)))
+    assert result["status"] == "blocked"
+    assert result["reason"] == "empty_cart"
+    assert issuer.issued_cards == []
+
+    kinds = [entry.kind for entry in AuditLog(tmp_path / "audit.jsonl").read_entries()]
+    assert kinds == ["added_to_cart", "cart_cleared", "checkout_blocked"]
+
+
 def test_serve_environment_guard_and_mcp_tool_registration(tmp_path: Path) -> None:
     treasury = Account.create()
     with pytest.raises(RuntimeError, match="WALLET_PRIVATE_KEY"):
@@ -377,7 +417,13 @@ def test_serve_environment_guard_and_mcp_tool_registration(tmp_path: Path) -> No
         browser=FakeBrowser(),
     )
     tools = asyncio.run(mock_server.list_tools())
-    assert {tool.name for tool in tools} == {"search", "add_to_cart", "checkout", "status"}
+    assert {tool.name for tool in tools} == {
+        "search",
+        "add_to_cart",
+        "clear_cart",
+        "checkout",
+        "status",
+    }
 
     mock_status_res = asyncio.run(mock_server.call_tool("status", {}))
     mock_status = mock_status_res.structured_content
