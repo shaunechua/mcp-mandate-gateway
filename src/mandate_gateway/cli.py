@@ -18,6 +18,7 @@ from mandate_gateway.domain import format_sgd, resolve_gateway_mode, resolve_sta
 from mandate_gateway.fuji import FujiClient, FujiError, MockChain
 from mandate_gateway.mandate import (
     ActiveMandateExistsError,
+    MandateVerificationError,
     create_mandate,
     list_mandates,
     mark_mandate_revoked,
@@ -203,7 +204,6 @@ def _cmd_mandate_revoke() -> int:
         print("Re-run 'mandate-gateway mandate revoke' once the treasury wallet has Fuji AVAX.")
         return 1
     return 0
-    return 0
 
 
 def _cmd_status() -> int:
@@ -364,7 +364,13 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "serve":
             run_stdio_server()
             return 0
-    except (ActiveMandateExistsError, ValueError, RuntimeError) as exc:
+    except (
+        ActiveMandateExistsError,
+        CardIssueFailed,
+        MandateVerificationError,
+        ValueError,
+        RuntimeError,
+    ) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
     return 1
