@@ -1,6 +1,6 @@
 # Mandate Gateway
 
-Mandate Gateway is an MCP stdio server that lets an AI agent search, add to cart, and prepare checkout on Lazada SG under a human-signed spending mandate. It funds a disposable Avalanche Fuji agent wallet with XSGD, mints one StraitsX one-time sandbox card when checkout passes policy checks, and stops for final human review in the browser.
+Mandate Gateway is an MCP stdio server that lets an AI agent search, add to cart, and prepare checkout on a merchant site under a human-signed spending mandate. It funds a disposable Avalanche Fuji agent wallet with XSGD, mints one StraitsX one-time sandbox card when checkout passes policy checks, and stops for final human review in the browser.
 
 ## Architecture
 
@@ -11,29 +11,29 @@ sequenceDiagram
     actor Shopper
     participant Agent as Agent (MCP host)
     participant Gateway as Mandate Gateway
-    participant Lazada as Lazada SG
+    participant Merchant
 
     Shopper->>Gateway: Sign and fund a spending mandate (CLI)
     Shopper->>Agent: Ask it to shop
     Agent->>Gateway: search, add_to_cart
-    Gateway->>Lazada: Search and add items in headed Edge
+    Gateway->>Merchant: Search and add items in headed Edge
     Gateway-->>Agent: Sanitized results
     Agent->>Gateway: checkout
-    Gateway->>Lazada: Open checkout and read the total
+    Gateway->>Merchant: Open checkout and read the total
     Gateway->>Gateway: Check policy and issue a StraitsX card
-    Gateway->>Lazada: Show the card in a new browser tab
+    Gateway->>Merchant: Show the card in a new browser tab
     Gateway-->>Agent: ready_for_human_review
-    Shopper->>Lazada: Review the order and click Place Order
+    Shopper->>Merchant: Review the order and click Place Order
 ```
 
 ## Trust model
 
 The system has four actors:
 
-- **Shopper** holds the treasury key (`WALLET_PRIVATE_KEY` in `.env`), signs EIP-712 spending mandates through the CLI, logs into Lazada SG in the headed browser window, and clicks **Place Order**.
+- **Shopper** holds the treasury key (`WALLET_PRIVATE_KEY` in `.env`), signs EIP-712 spending mandates through the CLI, logs into the merchant site in the headed browser window, and clicks **Place Order**.
 - **Agent** is any MCP host model (Claude Code or Copilot CLI). It calls only `search`, `add_to_cart`, `checkout`, and `status`. It never receives private keys, card PAN, CVV, `card_html`, or `card_opaque_id`.
 - **Mandate Gateway (`mandate-gateway serve`)** owns the headed Microsoft Edge profile, verifies the mandate signature against `MANDATE_GATEWAY_TREASURY`, enforces spending policy, holds the disposable agent wallet key, issues the card, displays `card_html` in a fresh blank browser tab with `set_content`, and writes a hash-chained audit log.
-- **Lazada SG** is the only supported merchant (`MerchantId.LAZADA`) for now. Product titles, seller names, and page text are treated as untrusted data and sanitized before returning to the model.
+- **Merchant** is the shopping site. Lazada SG (`MerchantId.LAZADA`) is the only supported merchant for now. Product titles, seller names, and page text are treated as untrusted data and sanitized before returning to the model.
 
 ### Key separation rules
 
@@ -112,16 +112,16 @@ uv run mandate-gateway probe
 
 ### 3. Shop through your MCP host
 
-Ask your MCP host agent to shop on Lazada SG. Example prompt:
+Ask your MCP host agent to shop. Example prompt:
 
-> Find roasted chestnuts on Lazada SG under S$10, add one pack to the cart, and prepare checkout under S$10.
+> Find roasted chestnuts under S$10, add one pack to the cart, and prepare checkout under S$10.
 
 The server executes these steps:
 
-1. `search(query="roasted chestnuts", max_price_sgd=10)` types the query into Lazada SG's search box in headed Edge, reads the results JSON the page loads itself, and returns sanitized titles, SGD prices, and `product_ref` values such as `lazada:301150804:527232410`. All browser steps pause, type, and scroll at a human pace, so each tool call takes a few seconds.
+1. `search(query="roasted chestnuts", max_price_sgd=10)` types the query into the merchant's search box in headed Edge, reads the results JSON the page loads itself, and returns sanitized titles, SGD prices, and `product_ref` values. All browser steps pause, type, and scroll at a human pace, so each tool call takes a few seconds.
 2. `add_to_cart(product_ref=..., qty=1)` opens the product page and clicks **Add to Cart**. If you are logged out, the tool returns `human_action_required` with reason `login`. Sign in directly inside the open Edge window, then retry `add_to_cart`.
-3. `checkout(confirm_under_sgd=10)` verifies the mandate, checks Fuji for unreconciled payments, selects only agent-added items in the Lazada cart, and reads the grand total. When the policy check passes (whole-SGD card sizing between S$5 and S$30), the server mints one card, opens a fresh browser tab with `card_html`, and returns `ready_for_human_review`.
-4. Review the open Lazada checkout page and the card tab in Edge. Click **Place Order** yourself to complete the purchase.
+3. `checkout(confirm_under_sgd=10)` verifies the mandate, checks Fuji for unreconciled payments, selects only agent-added items in the merchant cart, and reads the grand total. When the policy check passes (whole-SGD card sizing between S$5 and S$30), the server mints one card, opens a fresh browser tab with `card_html`, and returns `ready_for_human_review`.
+4. Review the open checkout page and the card tab in Edge. Click **Place Order** yourself to complete the purchase.
 
 ### 4. Revoke the mandate and verify the audit log
 
@@ -152,7 +152,7 @@ Run static type checks on `src`:
 uv run mypy
 ```
 
-Run the live Lazada SG MCP stdio check (launches headed Edge through `mandate-gateway serve` with a throwaway treasury address):
+Run the live merchant MCP stdio check (launches headed Edge through `mandate-gateway serve` with a throwaway treasury address):
 
 ```powershell
 uv run python scripts/live_mcp_check.py
@@ -161,7 +161,6 @@ uv run python scripts/live_mcp_check.py
 ## Known limits
 
 - StraitsX sandbox cards are issued on Avalanche Fuji testnet and cannot pay real merchants.
-- Only Lazada SG (`MerchantId.LAZADA`) is supported.
 - Live card issuance requires outbound TCP 443 access to `card.straitsx.ai`.
 - Headed browser to avoid getting flagged.
-- Post-login Lazada cart item selection and checkout order-summary total selectors remain unverified until an operator logs in and rehearses checkout.
+- Post-login merchant cart item selection and checkout order-summary total selectors remain unverified until an operator logs in and rehearses checkout.
