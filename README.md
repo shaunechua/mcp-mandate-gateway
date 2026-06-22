@@ -2,14 +2,68 @@
 
 Mandate Gateway is an MCP stdio server that lets an AI agent search, add to cart, and prepare checkout on Lazada SG under a human-signed spending mandate. It funds a disposable Avalanche Fuji agent wallet with XSGD, mints one StraitsX one-time sandbox card when checkout passes policy checks, and stops for final human review in the browser.
 
+## Architecture
+
+The sequence below follows one purchase from mandate creation to revocation. The agent only sees tool results; private keys and card details stay inside the gateway and the browser.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor Shopper
+    participant CLI as mandate-gateway CLI
+    participant Agent as MCP host agent
+    participant GW as mandate-gateway serve
+    participant Edge as Edge + Lazada SG
+    participant SX as StraitsX card API
+    participant Fuji as Avalanche Fuji
+
+    Shopper->>CLI: mandate create --budget --per-purchase --ttl-hours
+    CLI->>CLI: Generate agent wallet, sign EIP-712 mandate with treasury key
+    CLI->>Fuji: Transfer XSGD budget from treasury to agent wallet
+
+    Shopper->>Agent: Shopping request with a price limit
+    Agent->>GW: search(query, max_price_sgd)
+    GW->>Edge: Type query, read the results JSON the page loads
+    GW-->>Agent: Sanitized titles, SGD prices, product_ref values
+    Agent->>GW: add_to_cart(product_ref, qty)
+    GW->>Edge: Open product page, click Add to Cart
+    GW-->>Agent: Added, or human_action_required (login)
+
+    Agent->>GW: checkout(confirm_under_sgd)
+    GW->>GW: Verify mandate signature against MANDATE_GATEWAY_TREASURY
+    GW->>GW: Reconcile unsettled payments from the audit log
+    GW->>Edge: Select agent-added cart items, open checkout, read grand total
+    GW->>Fuji: Read agent wallet XSGD balance
+    GW->>GW: Policy check (expiry, merchant, caps, confirm_under, balance)
+    alt Policy denies
+        GW-->>Agent: denied with a reason code
+    else Policy approves
+        GW->>SX: POST issue_card
+        SX-->>GW: HTTP 402 with PAYMENT-REQUIRED challenge
+        GW->>GW: Sign EIP-3009 transfer with agent wallet key
+        GW->>SX: POST issue_card with PAYMENT-SIGNATURE
+        SX->>Fuji: Settle XSGD payment
+        SX-->>GW: card_html, settlement_tx
+        GW->>Edge: Show card_html in a new blank tab
+        GW-->>Agent: ready_for_human_review (no card details)
+        Shopper->>Edge: Review order and card, click Place Order
+    end
+    Note over GW: Each decision and payment step is appended to the hash-chained audit.jsonl
+
+    Shopper->>CLI: mandate revoke
+    CLI->>Fuji: Sweep remaining XSGD back to treasury (EIP-3009)
+```
+
+In `mock` mode, `serve` replaces the StraitsX card issuance and the Fuji balance read with local mocks (see [Mock mode](#mock-mode)).
+
 ## Trust model
 
-The architecture maps the Agentpass commerce flow to four isolated actors:
+The system has four actors:
 
 - **Shopper** holds the treasury key (`WALLET_PRIVATE_KEY` in `.env`), signs EIP-712 spending mandates through the CLI, logs into Lazada SG in the headed browser window, and clicks **Place Order**.
-- **Agent** is any MCP host model (Claude Code, VS Code Copilot Chat, or Copilot CLI). It calls only `search`, `add_to_cart`, `checkout`, and `status`. It never receives private keys, card PAN, CVV, `card_html`, or `card_opaque_id`.
+- **Agent** is any MCP host model (Claude Code or Copilot CLI). It calls only `search`, `add_to_cart`, `checkout`, and `status`. It never receives private keys, card PAN, CVV, `card_html`, or `card_opaque_id`.
 - **Mandate Gateway (`mandate-gateway serve`)** owns the headed Microsoft Edge profile, verifies the mandate signature against `MANDATE_GATEWAY_TREASURY`, enforces spending policy, holds the disposable agent wallet key, issues the card, displays `card_html` in a fresh blank browser tab with `set_content`, and writes a hash-chained audit log.
-- **Lazada SG** is the only supported merchant (`MerchantId.LAZADA`). Product titles, seller names, and page text are treated as untrusted data and sanitized before returning to the model.
+- **Lazada SG** is the only supported merchant (`MerchantId.LAZADA`) for now. Product titles, seller names, and page text are treated as untrusted data and sanitized before returning to the model.
 
 ### Key separation rules
 
@@ -23,7 +77,7 @@ The architecture maps the Agentpass commerce flow to four isolated actors:
 ### Prerequisites
 
 - Python 3.12 or later and `uv`.
-- Microsoft Edge installed. Headed mode is required because headless Edge is blocked by policy.
+- Microsoft Edge installed.
 - An Avalanche Fuji treasury wallet with testnet XSGD (`0xd769410dc8772695A7f55a304d2125320A65c2a5`) and testnet AVAX for gas.
 
 ### Install dependencies
@@ -51,12 +105,12 @@ If your treasury wallet has `0` Fuji AVAX, on-chain ERC-20 `transfer` and EIP-30
 
 ### Register the MCP server
 
-This repository registers only `mandate-gateway serve` and passes only the public treasury address through `MANDATE_GATEWAY_TREASURY`:
+`.mcp.json` registers only `mandate-gateway serve` for Copilot CLI and Claude Code, and passes only the public treasury address through `MANDATE_GATEWAY_TREASURY`. Update that value if you use a different treasury address.
 
-- For Claude Code, use `.mcp.json`.
-- For VS Code, use `.vscode/mcp.json`.
+`.mcp.json` is a workspace config, so each host loads the server only after you trust this repository:
 
-Update `MANDATE_GATEWAY_TREASURY` in those files if you use a different treasury address.
+- **Copilot CLI** skips `.mcp.json` until the folder is trusted. Accept the folder-trust prompt when you start a session here, or add the repository path to `trustedFolders` in `~/.copilot/config.json`. If `mandate-gateway` is missing from `/mcp list`, run `copilot mcp list` in a shell; it prints a warning when it skips an untrusted folder. Then run `/mcp reload` or start a new session.
+- **Claude Code** asks you to approve project-scoped servers from `.mcp.json` the first time it loads them.
 
 ## Demo flow
 
@@ -106,7 +160,7 @@ uv run mandate-gateway audit verify
 
 When `card.straitsx.ai` is unreachable or when you want to rehearse the full browser checkout flow without Fuji AVAX or on-chain XSGD, set `MANDATE_GATEWAY_MODE=mock` in the MCP server environment (the default is `live`).
 
-In `mock` mode, `mandate-gateway serve` uses both `MockCardIssuer` and `MockChain`. `MockChain` computes each agent wallet's remaining balance from its signed mandate budget minus `card_amount_cents` of its `card_issued` audit entries, so checkout runs the exact same policy checks as `live` mode without moving funds. The `status` tool and CLI command report the active `mode`, and issued mock cards display a browser tab watermarked `DEMO MOCK CARD, NOT ISSUED BY STRAITSX`.
+In `mock` mode, `mandate-gateway serve` uses both `MockCardIssuer` and `MockChain`. `MockChain` computes each agent wallet's remaining balance from its signed mandate budget minus `card_amount_cents` of its `card_issued` audit entries, so checkout runs the exact same policy checks as `live` mode without moving funds. The `status` tool and CLI command report the active `mode`, and issued mock cards display a browser tab with a `DEMO MOCK CARD` banner.
 
 ## Verification commands
 
