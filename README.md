@@ -42,6 +42,34 @@ The system has four actors:
 3. State lives outside the repository under `MANDATE_GATEWAY_HOME` (default `~/.mandate-gateway`), away from the host agent's working directory.
 4. Never register raw StraitsX card MCP servers (`straitsx-card-sandbox` or `straitsx-card-prod`) alongside `mandate-gateway`. Registering them lets the agent bypass the mandate and mint cards directly.
 
+### How the mandate and the card limit spending
+
+Spending has two layers. The mandate is a pool of money with rules. Each StraitsX card is one slice that the gateway issues from that pool. The values below come from the demo command `mandate create --budget 10 --per-purchase 10 --ttl-hours 4`.
+
+```text
+Treasury wallet
+   │  mandate create: the shopper signs the rules and moves S$10 XSGD into the disposable wallet
+   ▼
+Layer 1, the pool (the mandate): S$10 budget, S$10 per purchase, Lazada, 4 hours
+   │  checkout: the gateway issues one card from the pool
+   ▼
+Layer 2, the slice (one card): for example S$8, usable once
+   │  Lazada charges the card
+   ▼
+StraitsX approves or declines the charge
+```
+
+The two layers are checked at different times:
+
+| Limit | Checked by | When |
+|---|---|---|
+| Mandate signature, expiry, and allowed merchants | Gateway (`policy.authorize`) | Before the gateway issues a card |
+| Per-purchase cap | Gateway | Before the gateway issues a card |
+| Budget | Gateway, and the disposable wallet, which holds only the budget in XSGD | Before the gateway issues a card |
+| Card amount | StraitsX | On every charge |
+
+The gateway is not in the payment path. When the merchant charges the card, the request goes through the card network to StraitsX, so after the gateway issues a card, only the card's own limit applies. A sandbox card has one limit, its amount. For that reason `checkout` reads the order total from the merchant's checkout page and sizes the card to it, rounded up to whole SGD with a S$5 minimum. For example, a S$7.89 order gets a S$8 card.
+
 ## Setup
 
 ### Prerequisites
