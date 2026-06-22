@@ -1,4 +1,4 @@
-"""Behavioral tests for the hand-rolled StraitsX HTTP 402 flow and MockCardIssuer."""
+"""Behavioral tests for the hand-rolled StraitsX HTTP 402 flow."""
 
 from __future__ import annotations
 
@@ -21,11 +21,9 @@ from mandate_gateway.fuji import (
 from mandate_gateway.straitsx import (
     CardIssueFailed,
     CardIssueUnknown,
-    MockCardIssuer,
     StraitsXCardIssuer,
     decode_base64_json,
     encode_base64_json,
-    validate_cardholder_name,
 )
 
 NOW = 1_700_000_000
@@ -244,24 +242,3 @@ def test_straitsx_raises_unknown_with_nonce_on_ambiguous_paid_response(
     assert len(recorded) == 1
     assert exc_info.value.nonce == recorded[0][0]
     assert exc_info.value.valid_before == recorded[0][1]
-
-
-def test_mock_card_issuer_watermarks_html_and_validates_cardholder_name() -> None:
-    agent = Account.create()
-    issuer = MockCardIssuer(clock=lambda: NOW)
-    signed: list[tuple[str, int]] = []
-    issued = asyncio.run(
-        issuer.issue_card(
-            agent_private_key=agent.key.hex(),
-            card_amount=Cents(500),
-            cardholder_name="Agent Shopper",
-            on_signed=lambda nonce, valid_before: signed.append((nonce, valid_before)),
-        )
-    )
-    assert len(signed) == 1
-    assert "DEMO MOCK CARD" in issued.card_html
-    assert "DEMO MOCK CARD" not in repr(issued)
-
-    for bad_name in ("A", "Agent123", "   ", "A" * 27, "Agent-Shopper"):
-        with pytest.raises(CardIssueFailed):
-            validate_cardholder_name(bad_name)

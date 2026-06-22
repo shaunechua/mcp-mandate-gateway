@@ -190,7 +190,6 @@ def test_shop_checkout_approved_issues_one_card_shows_audits_and_hides_secrets(
     assert len(issuer.issued_cards) == 1
     issued = issuer.issued_cards[0]
     assert len(browser.shown_cards) == 1
-    assert "DEMO MOCK CARD" in browser.shown_cards[0]
 
     serialized_result = json.dumps(result)
     assert "card_html" not in result
