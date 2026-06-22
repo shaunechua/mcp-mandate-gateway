@@ -149,7 +149,7 @@ The server executes these steps:
 1. `search(query="roasted chestnuts", max_price_sgd=10)` types the query into the merchant's search box in headed Edge, reads the results JSON the page loads itself, and returns sanitized titles, SGD prices, and `product_ref` values. All browser steps pause, type, and scroll at a human pace, so each tool call takes a few seconds.
 2. `add_to_cart(product_ref=..., qty=1)` opens the product page and clicks **Add to Cart**. If you are logged out, the tool returns `human_action_required` with reason `login`. Sign in directly inside the open Edge window, then retry `add_to_cart`.
 3. `checkout(confirm_under_sgd=10)` verifies the mandate, checks Fuji for unreconciled payments, selects only agent-added items in the merchant cart, and reads the grand total. When the policy check passes (whole-SGD card sizing between S$5 and S$30), the server mints one card, opens a fresh browser tab with `card_html`, and returns `ready_for_human_review`.
-4. Review the open checkout page and the card tab in Edge. Click **Place Order** yourself to complete the purchase.
+4. Review the open checkout page and the card tab in Edge. With a card that can pay a real merchant, click **Place Order** yourself to complete the purchase. Sandbox and mock cards can't pay a real merchant, so with them the demo ends at this review.
 
 ### 4. Revoke the mandate and verify the audit log
 
@@ -192,3 +192,4 @@ uv run python scripts/live_mcp_check.py
 - Live card issuance requires outbound TCP 443 access to `card.straitsx.ai`.
 - Headed browser to avoid getting flagged.
 - Post-login merchant cart item selection and checkout order-summary total selectors remain unverified until an operator logs in and rehearses checkout.
+- The card issuer enforces only the card amount, so the gateway reads the checkout total and the shopper reviews the order.
