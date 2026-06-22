@@ -8,7 +8,7 @@ from pathlib import Path
 import time
 from typing import Any
 
-from mandate_gateway.audit import AuditBroken, AuditLog, AuditValid
+from mandate_gateway.audit import AuditLog
 from mandate_gateway.browser import BrowserSession
 from mandate_gateway.domain import (
     Added,
@@ -62,7 +62,7 @@ class Shop:
         self._cardholder_name = validate_cardholder_name(cardholder_name)
         self._mode: GatewayMode = mode
         self._clock = clock or (lambda: int(time.time()))
-        self._audit = AuditLog(state_dir / "audit.jsonl")
+        self._audit = AuditLog.in_state_dir(state_dir)
         self._added_items: dict[MerchantId, dict[ProductRef, int]] = {}
         self._checkout_lock = asyncio.Lock()
 
@@ -86,11 +86,7 @@ class Shop:
         page = await self._browser.page_for(merchant)
         result = await merchant_impl.search(page, cleaned_query, max_price=max_price)
         if isinstance(result, HumanActionRequired):
-            return {
-                "status": "human_action_required",
-                "reason": result.reason,
-                "hint": result.hint,
-            }
+            return _human_action_response(result)
 
         sliced = result[:limit]
         return {
@@ -183,12 +179,8 @@ class Shop:
                     "min_qty": min_qty,
                     "max_qty": max_qty,
                 }
-            case HumanActionRequired(reason=reason, hint=hint):
-                return {
-                    "status": "human_action_required",
-                    "reason": reason,
-                    "hint": hint,
-                }
+            case HumanActionRequired():
+                return _human_action_response(result)
 
     def clear_cart(self, *, merchant: MerchantId = MerchantId.LAZADA) -> dict[str, Any]:
         removed = self._added_items.pop(merchant, {})
@@ -305,12 +297,8 @@ class Shop:
             checkout_result = await merchant_impl.open_checkout(page, expected_items)
 
             match checkout_result:
-                case HumanActionRequired(reason=reason, hint=hint):
-                    return {
-                        "status": "human_action_required",
-                        "reason": reason,
-                        "hint": hint,
-                    }
+                case HumanActionRequired():
+                    return _human_action_response(checkout_result)
                 case CheckoutBlocked(reason=reason, detail=detail):
                     self._audit.append(
                         "checkout_blocked",
@@ -448,71 +436,50 @@ class Shop:
             }
 
     def status(self) -> dict[str, Any]:
-        audit_result = self._audit.verify()
-        match audit_result:
-            case AuditValid(count=count):
-                audit_summary: dict[str, Any] = {"valid": True, "entries": count}
-            case AuditBroken(line=line, reason=reason):
-                audit_summary = {"valid": False, "broken_line": line, "reason": reason}
-
-        session_cart = {
-            merchant.value: [
-                {"product_ref": ref.encode(), "qty": qty}
-                for ref, qty in items.items()
-            ]
-            for merchant, items in self._added_items.items()
-            if items
-        }
-
         try:
-            record = load_latest_mandate(
-                self._state_dir,
-                expected_treasury=self._treasury_address,
-            )
+            mandate_info = self._mandate_status()
         except MandateVerificationError as exc:
-            return {
-                "status": "ok",
-                "mode": self._mode,
-                "treasury": self._treasury_address,
-                "mandate": {"status": "invalid", "error": str(exc)},
-                "session_cart": session_cart,
-                "audit": audit_summary,
-            }
-
-        if record is None:
-            mandate_info: dict[str, Any] = {"status": "none"}
-        else:
-            now = self._clock()
-            if record.state.revoked_at is not None:
-                mandate_state = "revoked"
-            elif now >= record.terms.expires_at:
-                mandate_state = "expired"
-            else:
-                mandate_state = "active"
-
-            balance_sgd: str | None = None
-            try:
-                balance = self._chain.xsgd_balance(record.terms.agent_wallet)
-                balance_sgd = format_sgd(balance)
-            except Exception:
-                balance_sgd = None
-
-            mandate_info = {
-                "status": mandate_state,
-                "agent_wallet": record.terms.agent_wallet,
-                "merchants": sorted(m.value for m in record.terms.merchants),
-                "budget_sgd": format_sgd(record.terms.budget),
-                "per_purchase_cap_sgd": format_sgd(record.terms.per_purchase_cap),
-                "expires_at": record.terms.expires_at,
-                "revoked_at": record.state.revoked_at,
-                "remaining_balance_sgd": balance_sgd,
-            }
+            mandate_info = {"status": "invalid", "error": str(exc)}
 
         return {
             "status": "ok",
             "mode": self._mode,
             "treasury": self._treasury_address,
             "mandate": mandate_info,
-            "session_cart": session_cart,
-            "audit": audit_summary,
+            "session_cart": {
+                merchant.value: [
+                    {"product_ref": ref.encode(), "qty": qty} for ref, qty in items.items()
+                ]
+                for merchant, items in self._added_items.items()
+                if items
+            },
+            "audit": self._audit.verify().summary(),
         }
+
+    def _mandate_status(self) -> dict[str, Any]:
+        record = load_latest_mandate(self._state_dir, expected_treasury=self._treasury_address)
+        if record is None:
+            return {"status": "none"}
+
+        if record.state.revoked_at is not None:
+            mandate_state = "revoked"
+        elif self._clock() >= record.terms.expires_at:
+            mandate_state = "expired"
+        else:
+            mandate_state = "active"
+
+        try:
+            balance_sgd: str | None = format_sgd(self._chain.xsgd_balance(record.terms.agent_wallet))
+        except Exception:
+            balance_sgd = None
+
+        return {
+            "status": mandate_state,
+            **record.terms.summary(),
+            "revoked_at": record.state.revoked_at,
+            "remaining_balance_sgd": balance_sgd,
+        }
+
+
+def _human_action_response(action: HumanActionRequired) -> dict[str, Any]:
+    return {"status": "human_action_required", "reason": action.reason, "hint": action.hint}

@@ -8,6 +8,7 @@ import json
 import os
 import sys
 import time
+from pathlib import Path
 from typing import Any
 
 from dotenv import load_dotenv
@@ -18,8 +19,10 @@ from mandate_gateway.domain import format_sgd, resolve_gateway_mode, resolve_sta
 from mandate_gateway.fuji import FujiClient, FujiError, MockChain
 from mandate_gateway.mandate import (
     ActiveMandateExistsError,
+    MandateRecord,
     MandateVerificationError,
     create_mandate,
+    latest_mandate,
     list_mandates,
     mark_mandate_revoked,
     normalize_address,
@@ -50,17 +53,19 @@ def _resolve_treasury_address_for_cli() -> str | None:
     return None
 
 
-def _cmd_new_wallet() -> int:
+def _cmd_new_wallet(_args: argparse.Namespace) -> int:
     account = Account.create()
     print(f"WALLET_ADDRESS={account.address}")
     print(f"WALLET_PRIVATE_KEY=0x{account.key.hex()}")
     return 0
 
 
-def _sweep_revoked_wallets(treasury_key: str, fuji: FujiClient, audit: AuditLog) -> list[str]:
+def _sweep_revoked_wallets(
+    state_dir: Path, treasury_key: str, fuji: FujiClient, audit: AuditLog
+) -> list[str]:
     treasury = normalize_address(Account.from_key(treasury_key).address)
     failures: list[str] = []
-    for rec in list_mandates(resolve_state_dir()):
+    for rec in list_mandates(state_dir):
         if rec.state.revoked_at is None or rec.terms.treasury != treasury:
             continue
         try:
@@ -95,7 +100,7 @@ def _cmd_mandate_create(args: argparse.Namespace) -> int:
         now=now,
     )
 
-    audit = AuditLog(state_dir / "audit.jsonl")
+    audit = AuditLog.in_state_dir(state_dir)
     for old in revoked:
         audit.append(
             "mandate_revoked",
@@ -118,7 +123,7 @@ def _cmd_mandate_create(args: argparse.Namespace) -> int:
     print(f"Expires at (unix): {record.terms.expires_at}")
 
     fuji = FujiClient()
-    for failure in _sweep_revoked_wallets(treasury_key, fuji, audit):
+    for failure in _sweep_revoked_wallets(state_dir, treasury_key, fuji, audit):
         print(f"WARNING: {failure}", file=sys.stderr)
     try:
         tx_hash = fuji.transfer_xsgd(treasury_key, record.terms.agent_wallet, record.terms.budget)
@@ -140,29 +145,23 @@ def _cmd_mandate_create(args: argparse.Namespace) -> int:
     return 0
 
 
-def _cmd_mandate_show() -> int:
-    state_dir = resolve_state_dir()
-    records = list_mandates(state_dir)
+def _cmd_mandate_show(_args: argparse.Namespace) -> int:
+    records = list_mandates(resolve_state_dir())
     if not records:
         print("No mandates stored.")
         return 0
 
     fuji = FujiClient()
     for idx, rec in enumerate(records):
-        state_label = "revoked" if rec.state.revoked_at is not None else "active"
         try:
             balance_text = f"S${format_sgd(fuji.xsgd_balance(rec.terms.agent_wallet))}"
         except Exception as exc:
             balance_text = f"unavailable ({exc})"
         summary = {
             "index": idx,
-            "state": state_label,
+            "state": "revoked" if rec.state.revoked_at is not None else "active",
             "treasury": rec.terms.treasury,
-            "agent_wallet": rec.terms.agent_wallet,
-            "merchants": sorted(m.value for m in rec.terms.merchants),
-            "budget_sgd": format_sgd(rec.terms.budget),
-            "per_purchase_cap_sgd": format_sgd(rec.terms.per_purchase_cap),
-            "expires_at": rec.terms.expires_at,
+            **rec.terms.summary(),
             "revoked_at": rec.state.revoked_at,
             "onchain_xsgd_balance": balance_text,
         }
@@ -170,21 +169,17 @@ def _cmd_mandate_show() -> int:
     return 0
 
 
-def _cmd_mandate_revoke() -> int:
+def _cmd_mandate_revoke(_args: argparse.Namespace) -> int:
     treasury_key = _require_treasury_key()
     state_dir = resolve_state_dir()
-    records = list_mandates(state_dir)
-    if not records:
+    target = latest_mandate(state_dir)
+    if target is None:
         print("No mandates stored.")
         return 0
 
-    non_revoked = [rec for rec in records if rec.state.revoked_at is None]
-    target = non_revoked[0] if non_revoked else records[0]
-    was_revoked = target.state.revoked_at is not None
-
     updated = mark_mandate_revoked(state_dir, target.terms.agent_wallet)
-    audit = AuditLog(state_dir / "audit.jsonl")
-    if not was_revoked:
+    audit = AuditLog.in_state_dir(state_dir)
+    if target.state.revoked_at is None:
         audit.append(
             "mandate_revoked",
             agent_wallet=updated.terms.agent_wallet,
@@ -197,7 +192,7 @@ def _cmd_mandate_revoke() -> int:
             f"{updated.state.revoked_at}; retrying XSGD sweep."
         )
 
-    failures = _sweep_revoked_wallets(treasury_key, FujiClient(), audit)
+    failures = _sweep_revoked_wallets(state_dir, treasury_key, FujiClient(), audit)
     for failure in failures:
         print(failure, file=sys.stderr)
     if failures:
@@ -206,15 +201,18 @@ def _cmd_mandate_revoke() -> int:
     return 0
 
 
-def _cmd_status() -> int:
+def _active_mandate(state_dir: Path) -> MandateRecord | None:
+    latest = latest_mandate(state_dir)
+    return latest if latest is not None and latest.state.revoked_at is None else None
+
+
+def _cmd_status(_args: argparse.Namespace) -> int:
     state_dir = resolve_state_dir()
     mode = resolve_gateway_mode()
     treasury = _resolve_treasury_address_for_cli()
     fuji = FujiClient()
     agent_chain = MockChain(state_dir) if mode == "mock" else fuji
-    records = list_mandates(state_dir)
-    non_revoked = [rec for rec in records if rec.state.revoked_at is None]
-    active = non_revoked[0] if non_revoked else None
+    active = _active_mandate(state_dir)
 
     output: dict[str, Any] = {
         "mode": mode,
@@ -234,30 +232,15 @@ def _cmd_status() -> int:
             agent_xsgd = format_sgd(agent_chain.xsgd_balance(active.terms.agent_wallet))
         except Exception as exc:
             agent_xsgd = f"error: {exc}"
-        output["active_mandate"] = {
-            "agent_wallet": active.terms.agent_wallet,
-            "merchants": sorted(m.value for m in active.terms.merchants),
-            "budget_sgd": format_sgd(active.terms.budget),
-            "per_purchase_cap_sgd": format_sgd(active.terms.per_purchase_cap),
-            "expires_at": active.terms.expires_at,
-            "remaining_xsgd_sgd": agent_xsgd,
-        }
+        output["active_mandate"] = {**active.terms.summary(), "remaining_xsgd_sgd": agent_xsgd}
 
-    audit_result = AuditLog(state_dir / "audit.jsonl").verify()
-    match audit_result:
-        case AuditValid(count=count, head_hash=head):
-            output["audit"] = {"valid": True, "entries": count, "head_hash": head}
-        case AuditBroken(line=line, reason=reason):
-            output["audit"] = {"valid": False, "broken_line": line, "reason": reason}
-
+    output["audit"] = AuditLog.in_state_dir(state_dir).verify().summary()
     print(json.dumps(output, indent=2))
     return 0
 
 
-def _cmd_audit_verify() -> int:
-    state_dir = resolve_state_dir()
-    result = AuditLog(state_dir / "audit.jsonl").verify()
-    match result:
+def _cmd_audit_verify(_args: argparse.Namespace) -> int:
+    match AuditLog.in_state_dir(resolve_state_dir()).verify():
         case AuditValid(count=count, head_hash=head_hash):
             print(f"OK: {count} entries verified (head={head_hash})")
             return 0
@@ -266,12 +249,10 @@ def _cmd_audit_verify() -> int:
             return 1
 
 
-def _cmd_probe() -> int:
-    state_dir = resolve_state_dir()
+def _cmd_probe(_args: argparse.Namespace) -> int:
     treasury = _resolve_treasury_address_for_cli()
     fuji = FujiClient()
-    records = list_mandates(state_dir)
-    active = next((rec for rec in records if rec.state.revoked_at is None), None)
+    active = _active_mandate(resolve_state_dir())
 
     result: dict[str, Any] = {"fuji": {}, "cardapi_challenge": None}
 
@@ -303,6 +284,11 @@ def _cmd_probe() -> int:
     return 0 if result["cardapi_challenge"] is not None else 1
 
 
+def _cmd_serve(_args: argparse.Namespace) -> int:
+    run_stdio_server()
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="mandate-gateway",
@@ -310,7 +296,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
-    sub.add_parser("new-wallet", help="Generate a new Avalanche EOA keypair.")
+    sub.add_parser("new-wallet", help="Generate a new Avalanche EOA keypair.").set_defaults(func=_cmd_new_wallet)
 
     mandate_parser = sub.add_parser("mandate", help="Create, inspect, or revoke spending mandates.")
     mandate_sub = mandate_parser.add_subparsers(dest="mandate_command", required=True)
@@ -324,46 +310,34 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Revoke any currently active mandate while keeping its key file for sweeping.",
     )
+    create_parser.set_defaults(func=_cmd_mandate_create)
 
-    mandate_sub.add_parser("show", help="Show stored mandates and balances.")
-    mandate_sub.add_parser("revoke", help="Revoke the active mandate and sweep XSGD from every revoked wallet to treasury.")
+    mandate_sub.add_parser("show", help="Show stored mandates and balances.").set_defaults(func=_cmd_mandate_show)
+    mandate_sub.add_parser(
+        "revoke", help="Revoke the active mandate and sweep XSGD from every revoked wallet to treasury."
+    ).set_defaults(func=_cmd_mandate_revoke)
 
-    sub.add_parser("status", help="Show treasury, active mandate, and audit chain status.")
+    sub.add_parser("status", help="Show treasury, active mandate, and audit chain status.").set_defaults(
+        func=_cmd_status
+    )
 
     audit_parser = sub.add_parser("audit", help="Inspect the hash-chained audit log.")
     audit_sub = audit_parser.add_subparsers(dest="audit_command", required=True)
-    audit_sub.add_parser("verify", help="Verify the hash chain in audit.jsonl.")
+    audit_sub.add_parser("verify", help="Verify the hash chain in audit.jsonl.").set_defaults(func=_cmd_audit_verify)
 
     sub.add_parser(
         "probe",
         help="Fetch an unsigned 402 challenge from StraitsX cardapi and print Fuji balances.",
-    )
-    sub.add_parser("serve", help="Run the Mandate Gateway MCP server over stdio.")
+    ).set_defaults(func=_cmd_probe)
+    sub.add_parser("serve", help="Run the Mandate Gateway MCP server over stdio.").set_defaults(func=_cmd_serve)
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = build_parser()
-    args = parser.parse_args(argv)
+    args = build_parser().parse_args(argv)
     try:
-        if args.command == "new-wallet":
-            return _cmd_new_wallet()
-        if args.command == "mandate":
-            if args.mandate_command == "create":
-                return _cmd_mandate_create(args)
-            if args.mandate_command == "show":
-                return _cmd_mandate_show()
-            if args.mandate_command == "revoke":
-                return _cmd_mandate_revoke()
-        if args.command == "status":
-            return _cmd_status()
-        if args.command == "audit" and args.audit_command == "verify":
-            return _cmd_audit_verify()
-        if args.command == "probe":
-            return _cmd_probe()
-        if args.command == "serve":
-            run_stdio_server()
-            return 0
+        result: int = args.func(args)
+        return result
     except (
         ActiveMandateExistsError,
         CardIssueFailed,
@@ -373,7 +347,6 @@ def main(argv: list[str] | None = None) -> int:
     ) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
-    return 1
 
 
 if __name__ == "__main__":

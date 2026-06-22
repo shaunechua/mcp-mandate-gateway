@@ -15,7 +15,7 @@ from eth_account.messages import encode_typed_data
 from eth_typing import ChecksumAddress
 from web3 import Web3
 
-from mandate_gateway.domain import Cents, MAX_CARD_CENTS, MIN_CARD_CENTS, MerchantId
+from mandate_gateway.domain import Cents, MAX_CARD_CENTS, MIN_CARD_CENTS, MerchantId, format_sgd
 
 FUJI_CHAIN_ID = 43113
 MANDATE_DOMAIN_NAME = "MandateGateway"
@@ -42,6 +42,15 @@ class MandateTerms:
 
     def serialized_merchants(self) -> str:
         return ",".join(sorted(m.value for m in self.merchants))
+
+    def summary(self) -> dict[str, Any]:
+        return {
+            "agent_wallet": self.agent_wallet,
+            "merchants": sorted(m.value for m in self.merchants),
+            "budget_sgd": format_sgd(self.budget),
+            "per_purchase_cap_sgd": format_sgd(self.per_purchase_cap),
+            "expires_at": self.expires_at,
+        }
 
 
 @dataclass(frozen=True)
@@ -265,14 +274,20 @@ def list_mandates(state_dir: Path) -> list[MandateRecord]:
     return records
 
 
-def load_latest_mandate(state_dir: Path, *, expected_treasury: str) -> MandateRecord | None:
+def latest_mandate(state_dir: Path) -> MandateRecord | None:
+    """Newest non-revoked mandate, else the newest revoked one. Signature not verified."""
     records = list_mandates(state_dir)
-    if not records:
-        return None
-    non_revoked = [rec for rec in records if rec.state.revoked_at is None]
-    selected = non_revoked[0] if non_revoked else records[0]
-    verify_mandate(selected.terms, selected.state.signature, expected_treasury=expected_treasury)
-    return selected
+    return next(
+        (rec for rec in records if rec.state.revoked_at is None),
+        records[0] if records else None,
+    )
+
+
+def load_latest_mandate(state_dir: Path, *, expected_treasury: str) -> MandateRecord | None:
+    record = latest_mandate(state_dir)
+    if record is not None:
+        verify_mandate(record.terms, record.state.signature, expected_treasury=expected_treasury)
+    return record
 
 
 def mark_mandate_revoked(

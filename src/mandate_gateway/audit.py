@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 import hashlib
 import json
 from pathlib import Path
@@ -35,11 +35,17 @@ class AuditValid:
     count: int
     head_hash: str
 
+    def summary(self) -> dict[str, Any]:
+        return {"valid": True, "entries": self.count, "head_hash": self.head_hash}
+
 
 @dataclass(frozen=True)
 class AuditBroken:
     line: int
     reason: str
+
+    def summary(self) -> dict[str, Any]:
+        return {"valid": False, "broken_line": self.line, "reason": self.reason}
 
 
 def _reject_forbidden_keys(value: Any) -> None:
@@ -75,6 +81,10 @@ def _compute_entry_hash(
 class AuditLog:
     def __init__(self, path: Path) -> None:
         self._path = path
+
+    @classmethod
+    def in_state_dir(cls, state_dir: Path) -> AuditLog:
+        return cls(state_dir / "audit.jsonl")
 
     @property
     def path(self) -> Path:
@@ -114,17 +124,9 @@ class AuditLog:
             prev_hash=prev_hash,
             hash=digest,
         )
-        record = {
-            "seq": entry.seq,
-            "ts": entry.ts,
-            "kind": entry.kind,
-            "data": entry.data,
-            "prev_hash": entry.prev_hash,
-            "hash": entry.hash,
-        }
         self._path.parent.mkdir(parents=True, exist_ok=True)
         with self._path.open("a", encoding="utf-8") as handle:
-            handle.write(json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n")
+            handle.write(json.dumps(asdict(entry), sort_keys=True, separators=(",", ":")) + "\n")
             handle.flush()
         return entry
 

@@ -111,7 +111,7 @@ class MockChain:
 
     def __init__(self, state_dir: Path) -> None:
         self._state_dir = state_dir
-        self._audit = AuditLog(state_dir / "audit.jsonl")
+        self._audit = AuditLog.in_state_dir(state_dir)
 
     def xsgd_balance(self, address: str) -> Cents:
         normalized = normalize_address(address)
@@ -341,7 +341,6 @@ class FujiClient:
             value=balance_units,
             valid_after=now - 60,
             valid_before=now + 600,
-            domain=XSGD_EIP712_DOMAIN,
         )
         fn = self._token.functions.transferWithAuthorization(
             agent,

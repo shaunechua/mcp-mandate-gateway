@@ -329,7 +329,7 @@ def test_mock_mode_checkout_tracks_budget_and_denies_third_card(tmp_path: Path) 
             "remaining_balance_sgd": "10.00",
         },
         "session_cart": {},
-        "audit": {"valid": True, "entries": 0},
+        "audit": {"valid": True, "entries": 0, "head_hash": "0" * 64},
     }
 
     first = asyncio.run(shop.checkout(Cents(600)))
