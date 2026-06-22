@@ -471,7 +471,7 @@ class LazadaMerchant:
         self,
         page: Page,
         expected: Sequence[tuple[ProductRef, int]],
-    ) -> CheckoutBlocked | None:
+    ) -> CheckoutBlocked | HumanActionRequired | None:
         expected_ids = {ref.item_id for ref, _ in expected}
 
         row_selector: str | None = None
@@ -530,6 +530,8 @@ class LazadaMerchant:
                 await think(0.3, 0.9)
 
             if await checkbox.is_checked() != should_check:
+                if (action := await _human_action(page, "checkout")) is not None:
+                    return action
                 return CheckoutBlocked(
                     reason="unexpected_cart_items",
                     detail="Failed to isolate only agent-added items in the Lazada cart.",
