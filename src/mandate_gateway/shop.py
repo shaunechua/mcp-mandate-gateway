@@ -148,6 +148,19 @@ class Shop:
                     "hint": hint,
                 }
 
+    def clear_cart(self, *, merchant: MerchantId = MerchantId.LAZADA) -> dict[str, Any]:
+        removed = self._added_items.pop(merchant, {})
+        self._audit.append(
+            "cart_cleared",
+            merchant=merchant.value,
+            product_refs=[ref.encode() for ref in removed],
+        )
+        return {
+            "status": "cleared",
+            "merchant": merchant.value,
+            "removed": [{"product_ref": ref.encode(), "qty": qty} for ref, qty in removed.items()],
+        }
+
     def _reconcile_unsettled_payments(self, agent_wallet: str, now: int) -> dict[str, Any] | None:
         entries = self._audit.read_entries()
         pending: dict[str, int] = {}

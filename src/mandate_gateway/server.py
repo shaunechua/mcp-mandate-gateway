@@ -124,6 +124,11 @@ def create_server(
         return await shop.add_to_cart(ref, qty=qty)
 
     @server.tool()
+    def clear_cart() -> dict[str, Any]:
+        """Forget the items this session added to the Lazada cart so checkout stops expecting them. Leaves the real Lazada cart unchanged."""
+        return shop.clear_cart()
+
+    @server.tool()
     async def checkout(confirm_under_sgd: float) -> dict[str, Any]:
         """Open checkout and mint a one-time card only if grand total is strictly below confirm_under_sgd."""
         confirm_under = sgd_to_cents(confirm_under_sgd)

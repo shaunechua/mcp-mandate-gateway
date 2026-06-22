@@ -38,7 +38,8 @@ LAZADA_CART_URL = "https://cart.lazada.sg/cart"
 _DIGITS_RE = re.compile(r"^[0-9]+\Z")
 _PRICE_NUMBER_RE = re.compile(r"^(?:S\$|SGD|\$)?\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)\Z", re.IGNORECASE)
 _INLINE_PRICE_RE = re.compile(r"(?:S\$|SGD|\$)\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)", re.IGNORECASE)
-_PDP_LINK_IDS_RE = re.compile(r"-i([0-9]+)(?:-s([0-9]+))?\.html", re.IGNORECASE)
+_PDP_LINK_IDS_RE = re.compile(r"[-/]i([0-9]+)(?:-s([0-9]+))?\.html", re.IGNORECASE)
+_EMPTY_CART_MARKERS = ("You haven't added anything here", "Your cart is empty")
 
 _CAPTCHA_MARKERS = (
     "punish",
@@ -428,7 +429,7 @@ class LazadaMerchant:
             return action
 
         body_preview = (await page.locator("body").inner_text(timeout=5_000))[:1000]
-        if "You haven't added anything here" in body_preview:
+        if any(marker in body_preview for marker in _EMPTY_CART_MARKERS):
             if "Sign in" in body_preview or "Login" in body_preview:
                 return _login_action("checkout")
             return CheckoutBlocked(
