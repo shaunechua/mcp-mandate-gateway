@@ -17,8 +17,10 @@ from mandate_gateway.domain import (
     CheckoutOpened,
     HumanActionRequired,
     MerchantId,
+    ProductDetails,
     ProductRef,
     QuantityNotAllowed,
+    ShippingOption,
     StoreBadge,
 )
 from mandate_gateway.merchants import _interact
@@ -208,9 +210,12 @@ def test_parse_checkout_total_candidates_fails_closed_when_absent_or_ambiguous()
 
 
 class _FakeLocator:
-    def __init__(self, visible: bool = False, on_click: Any = None) -> None:
+    def __init__(
+        self, visible: bool = False, on_click: Any = None, rows: list[dict[str, Any]] | None = None
+    ) -> None:
         self._visible = visible
         self._on_click = on_click
+        self._rows = rows or []
         self.typed = ""
 
     @property
@@ -229,6 +234,9 @@ class _FakeLocator:
     async def click(self) -> None:
         if self._on_click is not None:
             self._on_click()
+
+    async def evaluate_all(self, _script: str) -> list[dict[str, Any]]:
+        return self._rows
 
     async def press(self, _key: str) -> None:
         return None
@@ -281,10 +289,12 @@ class _FakeAddToCartPage:
         *,
         show_success_after_click: bool,
         qty_limit_payload: dict[str, Any] | None = None,
+        cart_rows: list[dict[str, Any]] | None = None,
     ) -> None:
         self.url = "https://www.lazada.sg/"
         self._show_success_after_click = show_success_after_click
         self._qty_limit_payload = qty_limit_payload
+        self._cart_rows = cart_rows
         self.clicked = False
         self.evaluated_sku_id: str | None = None
 
@@ -303,6 +313,8 @@ class _FakeAddToCartPage:
             return _FakeLocator(visible=True, on_click=self._handle_click)
         if selector == 'text="Added to cart"':
             return _FakeLocator(visible=self.clicked and self._show_success_after_click)
+        if selector == ".cart-item" and "cart.lazada.sg" in self.url:
+            return _FakeLocator(visible=True, rows=self._cart_rows)
         return _FakeLocator(visible=False)
 
 
@@ -537,6 +549,83 @@ def test_add_to_cart_enforces_pdp_quantity_limits_with_fallbacks_and_skips_when_
     in_range_added = asyncio.run(merchant.add_to_cart(in_range_page, ref, qty=1))
     assert in_range_added == Added(ref=ref, qty=1, confirmed=True)
     assert in_range_page.clicked is True
+
+
+PEANUTS = ProductRef(MerchantId.LAZADA, "2940064947", "20221700430")
+OTHER_ROW = {
+    "hrefs": ["https://www.lazada.sg//products/i22222222-s33333333.html"],
+    "qty": "9",
+    "text": "Other item\nMinimum purchase quantity for this item is 9. Please add more to cart.",
+}
+
+
+@pytest.mark.parametrize(
+    ("qty_in_cart", "message", "expected_min"),
+    [
+        ("1", "\nMinimum purchase quantity for this item is 3. Please add more to cart.", 3),
+        ("3", "", None),
+    ],
+)
+def test_add_to_cart_reports_quantity_and_minimum_from_the_items_own_cart_row(
+    qty_in_cart: str, message: str, expected_min: int | None
+) -> None:
+    page = _FakeAddToCartPage(
+        show_success_after_click=True,
+        qty_limit_payload={"targetLimit": {"min": 1, "max": 50}},
+        cart_rows=[
+            OTHER_ROW,
+            {
+                "hrefs": ["https://www.lazada.sg//products/i2940064947-s20221700430.html?urlFlag=true"],
+                "qty": qty_in_cart,
+                "text": f"Kacang Kapri Tari Bali 300g\nNo Brand{message}\n$4.50",
+            },
+        ],
+    )
+
+    result = asyncio.run(LazadaMerchant().add_to_cart(page, PEANUTS, qty=1))
+
+    assert result == Added(
+        ref=PEANUTS, qty=1, confirmed=True, cart_qty=int(qty_in_cart), unmet_min_qty=expected_min
+    )
+
+
+class _FakeDetailsPage(_FakeAddToCartPage):
+    def __init__(self, delivery_options: Any) -> None:
+        super().__init__(
+            show_success_after_click=False,
+            qty_limit_payload={"targetLimit": {"min": 1, "max": 50}},
+        )
+        self._delivery_options = delivery_options
+
+    async def evaluate(self, script: str, sku_id: str | None = None) -> Any:
+        if "deliveryOptions" in script:
+            return self._delivery_options
+        return await super().evaluate(script, sku_id)
+
+
+@pytest.mark.parametrize(
+    ("delivery_options", "expected"),
+    [
+        (
+            [
+                {"dataType": "delivery", "title": "Standard", "fee": "$1.99", "feeValue": 1.99},
+                {"dataType": "service", "title": "Ships from Overseas", "feeValue": 0},
+                {"dataType": "delivery", "title": "Collection Point", "fee": "Free", "feeValue": 0},
+                {"dataType": "delivery", "title": "No fee listed"},
+            ],
+            (ShippingOption("Standard", Cents(199)), ShippingOption("Collection Point", Cents(0))),
+        ),
+        (None, ()),
+    ],
+)
+def test_details_returns_delivery_fees_and_quantity_limits(
+    delivery_options: Any, expected: tuple[ShippingOption, ...]
+) -> None:
+    merchant = LazadaMerchant(shipping_timeout_s=0)
+
+    result = asyncio.run(merchant.details(_FakeDetailsPage(delivery_options), PEANUTS))
+
+    assert result == ProductDetails(ref=PEANUTS, shipping=expected, min_qty=1, max_qty=50)
 
 
 NUTS = ProductRef(MerchantId.LAZADA, "13819554517", "124824914897")

@@ -14,6 +14,7 @@ from mandate_gateway.domain import (
     HumanActionRequired,
     MerchantId,
     Product,
+    ProductDetails,
     ProductRef,
 )
 from mandate_gateway.merchants.lazada import LazadaMerchant
@@ -28,6 +29,12 @@ class Merchant(Protocol):
         query: str,
         max_price: Cents | None = None,
     ) -> list[Product] | HumanActionRequired: ...
+
+    async def details(
+        self,
+        page: Page,
+        ref: ProductRef,
+    ) -> ProductDetails | HumanActionRequired: ...
 
     async def add_to_cart(
         self,

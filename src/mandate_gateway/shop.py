@@ -144,6 +144,27 @@ class Shop:
             ],
         }
 
+    async def product_details(self, ref: ProductRef) -> dict[str, Any]:
+        page = await self._browser.page_for(ref.merchant)
+        result = await self._merchants[ref.merchant].details(page, ref)
+        if isinstance(result, HumanActionRequired):
+            return _human_action_response(result)
+        return {
+            "status": "ok",
+            "product_ref": ref.encode(),
+            "shipping": [
+                {"method": option.method, "fee_sgd": format_sgd(option.fee)}
+                for option in result.shipping
+            ],
+            "min_qty": result.min_qty,
+            "max_qty": result.max_qty,
+            "note": (
+                "Fees are the shop's estimate for this item and can change with quantity or address."
+                if result.shipping
+                else "Shipping fee unknown: the product page does not list one."
+            ),
+        }
+
     async def add_to_cart(self, ref: ProductRef, qty: int = 1) -> dict[str, Any]:
         if isinstance(qty, bool) or qty < 1 or qty > 10:
             raise ValueError("qty must be an integer between 1 and 10")
@@ -153,7 +174,13 @@ class Shop:
         result = await merchant_impl.add_to_cart(page, ref, qty)
 
         match result:
-            case Added(ref=added_ref, qty=added_qty, confirmed=confirmed):
+            case Added(
+                ref=added_ref,
+                qty=added_qty,
+                confirmed=confirmed,
+                cart_qty=cart_qty,
+                unmet_min_qty=unmet_min_qty,
+            ):
                 cart = self._added_items.setdefault(added_ref.merchant, {})
                 cart[added_ref] = cart.get(added_ref, 0) + added_qty
                 self._audit.append(
@@ -162,6 +189,8 @@ class Shop:
                     product_ref=added_ref.encode(),
                     qty=added_qty,
                     confirmed=confirmed,
+                    cart_qty=cart_qty,
+                    unmet_min_qty=unmet_min_qty,
                 )
                 output: dict[str, Any] = {
                     "status": "added",
@@ -169,8 +198,22 @@ class Shop:
                     "product_ref": added_ref.encode(),
                     "qty": added_qty,
                     "confirmed": confirmed,
+                    "cart_qty": cart_qty,
                 }
-                if not confirmed:
+                if unmet_min_qty is not None:
+                    output["status"] = "below_minimum"
+                    output["min_qty"] = unmet_min_qty
+                    output["note"] = (
+                        f"The item is in the cart, but the shop sells at least {unmet_min_qty} of it. "
+                        "Tell the human before requesting a card: either add the missing quantity, "
+                        "or pick another item and ask the human to remove this one from the cart."
+                    )
+                elif cart_qty is not None and cart_qty > added_qty:
+                    output["note"] = (
+                        f"The cart now holds {cart_qty} of this item, including earlier adds. "
+                        "Tell the human, because checkout charges for all of them."
+                    )
+                elif not confirmed:
                     output["note"] = (
                         "No cart confirmation signal appeared after clicking Add to Cart; "
                         "checkout verifies the cart contents before issuing a card."

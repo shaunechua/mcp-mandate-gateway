@@ -34,9 +34,9 @@ sequenceDiagram
 The system has four actors:
 
 - **Shopper** holds the treasury key (`WALLET_PRIVATE_KEY` in `.env`), signs EIP-712 spending mandates through the CLI, logs into the merchant site in the headed browser window, confirms the total of each card request, types the card into the shop's checkout, and clicks **Place Order**.
-- **Agent** is any MCP host model (Claude Code or Copilot CLI). It calls only `search`, `add_to_cart`, `clear_cart`, `request_card`, `checkout`, and `status`. It never receives private keys, card PAN, CVV, `card_html`, or `card_opaque_id`.
+- **Agent** is any MCP host model (Claude Code or Copilot CLI). It calls only `search`, `product_details`, `add_to_cart`, `clear_cart`, `request_card`, `checkout`, and `status`. It never receives private keys, card PAN, CVV, `card_html`, or `card_opaque_id`.
 - **Mandate Gateway (`mandate-gateway serve`)** owns the headed Microsoft Edge profile, verifies the mandate signature against `MANDATE_GATEWAY_TREASURY`, enforces spending policy, holds the disposable agent wallet key, issues the card, displays `card_html` in a fresh blank browser tab with `set_content`, and writes a hash-chained audit log.
-- **Merchant** is the shopping site. `request_card` works for any shop that the mandate lists. `search`, `add_to_cart`, and `checkout` support only Lazada SG (`MerchantId.LAZADA`). Product titles, seller names, and page text are treated as untrusted data and sanitized before returning to the model.
+- **Merchant** is the shopping site. `request_card` works for any shop that the mandate lists. `search`, `product_details`, `add_to_cart`, and `checkout` support only Lazada SG (`MerchantId.LAZADA`). Product titles, seller names, and page text are treated as untrusted data and sanitized before returning to the model.
 
 ### Key separation rules
 
@@ -160,9 +160,10 @@ Ask your MCP host agent to shop. Example prompt:
 The server executes these steps:
 
 1. `search(query="roasted chestnuts", max_price_sgd=10)` types the query into the merchant's search box in headed Edge, reads the results JSON the page loads itself, and returns sanitized titles, SGD prices, and `product_ref` values. All browser steps pause, type, and scroll at a human pace, so each tool call takes a few seconds.
-2. `add_to_cart(product_ref=..., qty=1)` opens the product page and clicks **Add to Cart**. If you are logged out, the tool returns `human_action_required` with reason `login`. Sign in directly inside the open Edge window, then retry `add_to_cart`.
-3. `request_card(shop="lazada.sg", amount_sgd=8)` checks the mandate and opens a confirm page in Edge. Use the link on that page to open the shop, go to its checkout, and read the final total with shipping. Enter that total and click **Approve**. The server checks the mandate again, mints one card between S$5 and S$30, opens it in a new tab, and returns `ready_for_human_review`. **Decline**, or closing the tab, issues nothing. If you take longer than 25 seconds, the tool returns `awaiting_confirmation` and the agent calls it again. The page stays open for 10 minutes.
-4. Check the items in the shop's checkout. With a card that can pay a real merchant, type the card in and click **Place Order** yourself. Sandbox and mock cards can't pay a real merchant, so with them the demo ends at this review.
+2. `product_details(product_ref=...)` opens the product page and returns the shipping fees and quantity limits, so the agent can compare the price with shipping before it recommends an item. RedMart items don't list a fee.
+3. `add_to_cart(product_ref=..., qty=1)` opens the product page, clicks **Add to Cart**, and reads the item's row in the cart. It returns the total quantity in the cart, or `below_minimum` if Lazada requires more. Lazada shows some minimums only in a signed-in cart. If you are logged out, the tool returns `human_action_required` with reason `login`. Sign in directly inside the open Edge window, then retry `add_to_cart`.
+4. `request_card(shop="lazada.sg", amount_sgd=8)` checks the mandate and opens a confirm page in Edge. Use the link on that page to open the shop, go to its checkout, and read the final total with shipping. Enter that total and click **Approve**. The server checks the mandate again, mints one card between S$5 and S$30, opens it in a new tab, and returns `ready_for_human_review`. **Decline**, or closing the tab, issues nothing. If you take longer than 25 seconds, the tool returns `awaiting_confirmation` and the agent calls it again. The page stays open for 10 minutes.
+5. Check the items in the shop's checkout. With a card that can pay a real merchant, type the card in and click **Place Order** yourself. Sandbox and mock cards can't pay a real merchant, so with them the demo ends at this review.
 
 For another shop, add the item to its cart yourself and ask the agent for a card, for example "request a S$8 card for shopee.sg".
 

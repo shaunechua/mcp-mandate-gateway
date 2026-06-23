@@ -392,6 +392,34 @@ def test_shop_add_to_cart_reports_quantity_not_allowed_without_recording_cart_en
     assert entries[0].data["requested"] == 1
 
 
+@pytest.mark.parametrize(
+    ("cart_qty", "unmet_min_qty", "status", "has_note"),
+    [(1, 3, "below_minimum", True), (3, None, "added", True), (1, None, "added", False)],
+)
+def test_shop_add_to_cart_flags_unmet_minimum_and_leftover_quantity(
+    tmp_path: Path, cart_qty: int, unmet_min_qty: int | None, status: str, has_note: bool
+) -> None:
+    treasury_addr, _ = _setup_mandate(tmp_path)
+    ref = ProductRef(MerchantId.LAZADA, "2940064947", "20221700430")
+    added = Added(ref=ref, qty=1, confirmed=True, cart_qty=cart_qty, unmet_min_qty=unmet_min_qty)
+    shop = Shop(
+        state_dir=tmp_path,
+        treasury_address=treasury_addr,
+        browser=FakeBrowser(),
+        chain=FakeChain(),
+        issuer=CountingMockIssuer(),
+        merchants={MerchantId.LAZADA: FakeMerchant(CheckoutOpened(total=Cents(500)), add_result=added)},
+        clock=lambda: NOW,
+    )
+
+    result = asyncio.run(shop.add_to_cart(ref, qty=1))
+
+    assert result["status"] == status
+    assert result["cart_qty"] == cart_qty
+    assert result.get("min_qty") == unmet_min_qty
+    assert ("note" in result) is has_note
+
+
 class AddOnlyLazada(LazadaMerchant):
     async def add_to_cart(self, page: Any, ref: ProductRef, qty: int) -> AddResult:
         return Added(ref=ref, qty=qty, confirmed=True)
@@ -470,6 +498,7 @@ def test_serve_environment_guard_and_mcp_tool_registration(tmp_path: Path) -> No
     tools = asyncio.run(mock_server.list_tools())
     assert {tool.name for tool in tools} == {
         "search",
+        "product_details",
         "add_to_cart",
         "clear_cart",
         "request_card",

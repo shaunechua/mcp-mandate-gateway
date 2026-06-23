@@ -11,6 +11,7 @@ import re
 from typing import Any
 from urllib.parse import parse_qsl, urlsplit
 
+from playwright.async_api import Error as PlaywrightError
 from playwright.async_api import Page, Response
 from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 
@@ -23,10 +24,15 @@ from mandate_gateway.domain import (
     CheckoutResult,
     HumanActionRequired,
     MerchantId,
+    MAX_SHORT_MERCHANT_TEXT_LENGTH,
     Product,
+    ProductDetails,
     ProductRef,
     QuantityNotAllowed,
+    ShippingOption,
     StoreBadge,
+    sanitize_merchant_text,
+    sgd_to_cents,
 )
 from mandate_gateway.merchants._interact import (
     any_visible,
@@ -46,6 +52,7 @@ _SOLD_COUNT_RE = re.compile(
 )
 _DISCOUNT_PCT_RE = re.compile(r"^\s*-?\s*([0-9]{1,2})\s*%(?:\s*off)?\s*\Z", re.IGNORECASE)
 _PDP_LINK_IDS_RE = re.compile(r"[-/]i([0-9]+)(?:-s([0-9]+))?\.html", re.IGNORECASE)
+_CART_MIN_QTY_RE = re.compile(r"minimum purchase quantity for this item is ([0-9]+)", re.IGNORECASE)
 _EMPTY_CART_MARKERS = ("You haven't added anything here", "Your cart is empty")
 
 _URL_SUBSTRING_CAPTCHA_MARKERS = (
@@ -108,6 +115,17 @@ _PDP_QUANTITY_LIMIT_JS = """(skuId) => {
         : null;
     return { targetLimit, defaultLimit, pickerLimit };
 }"""
+
+_PDP_DELIVERY_OPTIONS_JS = """(skuId) => {
+    const options = window.__moduleData__?.data?.root?.fields?.deliveryOptions;
+    return options?.[skuId] ?? (skuId ? null : Object.values(options ?? {})[0]) ?? null;
+}"""
+
+_CART_ROWS_JS = """rows => rows.map(row => ({
+    hrefs: [...row.querySelectorAll('a[href]')].map(a => a.getAttribute('href')),
+    qty: row.querySelector('.next-number-picker input')?.value ?? null,
+    text: row.innerText,
+}))"""
 
 # Selectors below require a logged-in Lazada SG session and remain unverified
 # until the operator login rehearsal in criterion 5.
@@ -444,6 +462,72 @@ async def _read_pdp_quantity_limit(
     return parse_quantity_limit(raw)
 
 
+def parse_shipping_options(raw: Any) -> tuple[ShippingOption, ...]:
+    if not isinstance(raw, list):
+        return ()
+    options: list[ShippingOption] = []
+    for entry in raw:
+        if not isinstance(entry, Mapping) or entry.get("dataType") != "delivery":
+            continue
+        method = sanitize_merchant_text(
+            str(entry.get("title") or ""), max_length=MAX_SHORT_MERCHANT_TEXT_LENGTH
+        )
+        fee_value = entry.get("feeValue")
+        if not method or fee_value is None:
+            continue
+        try:
+            fee = sgd_to_cents(fee_value)
+        except ValueError:
+            continue
+        if int(fee) >= 0:
+            options.append(ShippingOption(method=method, fee=fee))
+    return tuple(options)
+
+
+async def _read_shipping_options(
+    page: Page, sku_id: str | None, *, timeout_s: float
+) -> tuple[ShippingOption, ...]:
+    deadline = asyncio.get_running_loop().time() + timeout_s
+    while True:
+        try:
+            raw = await page.evaluate(_PDP_DELIVERY_OPTIONS_JS, sku_id)
+        except PlaywrightError:
+            raw = None
+        options = parse_shipping_options(raw)
+        if options or asyncio.get_running_loop().time() >= deadline:
+            return options
+        await asyncio.sleep(0.25)
+
+
+def parse_cart_item(rows: Any, ref: ProductRef) -> tuple[int | None, int | None]:
+    """Return the cart quantity of ref and the minimum Lazada says it still misses."""
+    for row in rows if isinstance(rows, list) else []:
+        for href in row.get("hrefs") or []:
+            match = _PDP_LINK_IDS_RE.search(href or "")
+            if match is None or match.group(1) != ref.item_id:
+                continue
+            if ref.variant_id and match.group(2) and match.group(2) != ref.variant_id:
+                continue
+            minimum = _CART_MIN_QTY_RE.search(str(row.get("text") or ""))
+            return (
+                _parse_positive_int(row.get("qty")),
+                int(minimum.group(1)) if minimum is not None else None,
+            )
+    return (None, None)
+
+
+async def _read_cart_item(page: Page, ref: ProductRef) -> tuple[int | None, int | None]:
+    # Lazada shows some minimums only here, in a signed-in cart; the product page says 1.
+    try:
+        await page.goto(LAZADA_CART_URL, wait_until="domcontentloaded", timeout=30_000)
+        rows = page.locator(".cart-item")
+        await rows.first.wait_for(state="visible", timeout=10_000)
+        await think(1.0, 2.0)
+        return parse_cart_item(await rows.evaluate_all(_CART_ROWS_JS), ref)
+    except PlaywrightError:
+        return (None, None)
+
+
 async def _set_pdp_quantity(page: Page, qty: int) -> None:
     for selector in _QTY_INPUT_SELECTORS:
         locator = page.locator(selector).first
@@ -474,8 +558,11 @@ async def _set_pdp_quantity(page: Page, qty: int) -> None:
 class LazadaMerchant:
     id: MerchantId = MerchantId.LAZADA
 
-    def __init__(self, *, confirm_timeout_s: float = 6.0) -> None:
+    def __init__(
+        self, *, confirm_timeout_s: float = 6.0, shipping_timeout_s: float = 6.0
+    ) -> None:
         self._confirm_timeout_s = confirm_timeout_s
+        self._shipping_timeout_s = shipping_timeout_s
 
     async def search(
         self,
@@ -524,6 +611,21 @@ class LazadaMerchant:
 
         return parse_search(payload, max_price=max_price)
 
+    async def details(
+        self,
+        page: Page,
+        ref: ProductRef,
+    ) -> ProductDetails | HumanActionRequired:
+        await page.goto(ref.url(), wait_until="domcontentloaded", timeout=30_000)
+        await think(0.5, 1.5)
+        if await _detect_captcha(page):
+            return _captcha_action("product_details")
+        shipping = await _read_shipping_options(
+            page, ref.variant_id, timeout_s=self._shipping_timeout_s
+        )
+        min_qty, max_qty = await _read_pdp_quantity_limit(page, ref.variant_id)
+        return ProductDetails(ref=ref, shipping=shipping, min_qty=min_qty, max_qty=max_qty)
+
     async def add_to_cart(
         self,
         page: Page,
@@ -558,17 +660,25 @@ class LazadaMerchant:
                 return action
             raise RuntimeError(f"Could not find Add to Cart button on {ref.url()}")
 
+        confirmed = False
         deadline = asyncio.get_running_loop().time() + self._confirm_timeout_s
-        while asyncio.get_running_loop().time() < deadline:
+        while not confirmed and asyncio.get_running_loop().time() < deadline:
             if (action := await _human_action(page, "add_to_cart")) is not None:
                 return action
-            if await any_visible(page, _CART_SUCCESS_SELECTORS):
-                return Added(ref=ref, qty=qty, confirmed=True)
-            await asyncio.sleep(0.3)
+            confirmed = await any_visible(page, _CART_SUCCESS_SELECTORS)
+            if not confirmed:
+                await asyncio.sleep(0.3)
 
-        if (action := await _human_action(page, "add_to_cart")) is not None:
+        if not confirmed and (action := await _human_action(page, "add_to_cart")) is not None:
             return action
-        return Added(ref=ref, qty=qty, confirmed=False)
+        cart_qty, unmet_min_qty = await _read_cart_item(page, ref)
+        return Added(
+            ref=ref,
+            qty=qty,
+            confirmed=confirmed,
+            cart_qty=cart_qty,
+            unmet_min_qty=unmet_min_qty,
+        )
 
     async def open_checkout(
         self,

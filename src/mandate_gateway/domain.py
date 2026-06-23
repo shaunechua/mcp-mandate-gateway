@@ -288,10 +288,26 @@ class Product:
 
 
 @dataclass(frozen=True)
+class ShippingOption:
+    method: str
+    fee: Cents
+
+
+@dataclass(frozen=True)
+class ProductDetails:
+    ref: ProductRef
+    shipping: tuple[ShippingOption, ...]
+    min_qty: int | None
+    max_qty: int | None
+
+
+@dataclass(frozen=True)
 class Added:
     ref: ProductRef
     qty: int
     confirmed: bool
+    cart_qty: int | None = None
+    unmet_min_qty: int | None = None
 
 
 @dataclass(frozen=True)
