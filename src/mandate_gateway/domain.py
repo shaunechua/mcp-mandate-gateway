@@ -82,6 +82,10 @@ def parse_shop_host(raw: str) -> ShopHost:
     return ShopHost(host)
 
 
+def is_same_or_subdomain(shop: ShopHost, parent: ShopHost) -> bool:
+    return shop == parent or shop.endswith(f".{parent}")
+
+
 class StoreBadge(StrEnum):
     LAZMALL = "lazmall"
     REDMART = "redmart"

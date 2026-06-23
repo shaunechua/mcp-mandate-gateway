@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 from pathlib import Path
 import time
 from typing import Any
 
 from mandate_gateway.audit import AuditLog
 from mandate_gateway.browser import BrowserSession
+from mandate_gateway.confirm_page import render_confirm_page
 from mandate_gateway.domain import (
     Added,
     Cents,
@@ -20,10 +22,14 @@ from mandate_gateway.domain import (
     MerchantId,
     ProductRef,
     QuantityNotAllowed,
+    ShopHost,
     format_sgd,
+    is_same_or_subdomain,
+    sgd_to_cents,
 )
 from mandate_gateway.fuji import ChainClient
 from mandate_gateway.mandate import (
+    MandateRecord,
     MandateVerificationError,
     load_latest_mandate,
     normalize_address,
@@ -35,8 +41,19 @@ from mandate_gateway.straitsx import (
     CardIssueUnknown,
     CardIssuer,
     DEFAULT_CARDHOLDER_NAME,
+    IssuedCard,
     validate_cardholder_name,
 )
+
+CONFIRM_TIMEOUT_S = 600.0
+DEFAULT_CONFIRM_POLL_S = 25.0
+
+
+@dataclass(frozen=True)
+class _PendingCardRequest:
+    shop: ShopHost
+    amount: Cents
+    task: asyncio.Task[dict[str, Any]]
 
 
 class Shop:
@@ -52,6 +69,7 @@ class Shop:
         cardholder_name: str = DEFAULT_CARDHOLDER_NAME,
         mode: GatewayMode = "live",
         clock: Callable[[], int] | None = None,
+        confirm_poll_s: float = DEFAULT_CONFIRM_POLL_S,
     ) -> None:
         self._state_dir = state_dir
         self._treasury_address = normalize_address(treasury_address)
@@ -62,9 +80,11 @@ class Shop:
         self._cardholder_name = validate_cardholder_name(cardholder_name)
         self._mode: GatewayMode = mode
         self._clock = clock or (lambda: int(time.time()))
+        self._confirm_poll_s = confirm_poll_s
         self._audit = AuditLog.in_state_dir(state_dir)
         self._added_items: dict[MerchantId, dict[ProductRef, int]] = {}
         self._checkout_lock = asyncio.Lock()
+        self._pending_card_request: _PendingCardRequest | None = None
 
     async def search(
         self,
@@ -245,6 +265,323 @@ class Shop:
 
         return None
 
+    def _load_usable_mandate(
+        self,
+        *,
+        now: int,
+        merchant: str,
+        deny_event: str,
+    ) -> MandateRecord | dict[str, Any]:
+        try:
+            record = load_latest_mandate(
+                self._state_dir,
+                expected_treasury=self._treasury_address,
+            )
+        except MandateVerificationError as exc:
+            self._audit.append(deny_event, merchant=merchant, code="invalid_mandate")
+            return {
+                "status": "denied",
+                "code": "invalid_mandate",
+                "message": str(exc),
+            }
+
+        if record is None:
+            return {
+                "status": "denied",
+                "code": "no_mandate",
+                "message": "No mandate found. Run 'mandate-gateway mandate create' first.",
+            }
+
+        if record.state.revoked_at is not None:
+            self._audit.append(
+                deny_event,
+                merchant=merchant,
+                agent_wallet=record.terms.agent_wallet,
+                code="revoked",
+            )
+            return {
+                "status": "denied",
+                "code": "revoked",
+                "message": "Mandate has been revoked.",
+            }
+
+        reconcile_block = self._reconcile_unsettled_payments(record.terms.agent_wallet, now)
+        if reconcile_block is not None:
+            return reconcile_block
+
+        return record
+
+    async def _issue_and_show_card(
+        self,
+        *,
+        record: MandateRecord,
+        merchant_label: str,
+        total: Cents,
+        card_amount: Cents,
+    ) -> IssuedCard | dict[str, Any]:
+        signed_nonce: str | None = None
+
+        def _on_signed(nonce: str, valid_before: int) -> None:
+            nonlocal signed_nonce
+            signed_nonce = nonce
+            self._audit.append(
+                "payment_signed",
+                agent_wallet=record.terms.agent_wallet,
+                merchant=merchant_label,
+                nonce=nonce,
+                valid_before=valid_before,
+                card_amount_cents=int(card_amount),
+            )
+
+        try:
+            issued = await self._issuer.issue_card(
+                agent_private_key=record.state.agent_private_key,
+                card_amount=card_amount,
+                cardholder_name=self._cardholder_name,
+                on_signed=_on_signed,
+            )
+        except CardIssueFailed as exc:
+            if signed_nonce is not None:
+                self._audit.append(
+                    "payment_failed",
+                    agent_wallet=record.terms.agent_wallet,
+                    nonce=signed_nonce,
+                    error=str(exc),
+                )
+            else:
+                self._audit.append(
+                    "card_issue_failed",
+                    agent_wallet=record.terms.agent_wallet,
+                    error=str(exc),
+                )
+            return {
+                "status": "error",
+                "code": "card_issue_failed",
+                "message": str(exc),
+            }
+        except CardIssueUnknown as exc:
+            self._audit.append(
+                "payment_unknown",
+                agent_wallet=record.terms.agent_wallet,
+                nonce=exc.nonce,
+                valid_before=exc.valid_before,
+                error=str(exc),
+            )
+            return {
+                "status": "error",
+                "code": "payment_unknown",
+                "message": str(exc),
+                "nonce": exc.nonce,
+                "valid_before": exc.valid_before,
+            }
+
+        self._audit.append(
+            "card_issued",
+            agent_wallet=record.terms.agent_wallet,
+            merchant=merchant_label,
+            nonce=signed_nonce or "",
+            card_opaque_id=issued.card_opaque_id,
+            settlement_tx=issued.settlement_tx,
+            card_amount_cents=int(card_amount),
+            total_cents=int(total),
+        )
+        await self._browser.show_card(issued.card_html)
+        return issued
+
+    async def request_card(self, shop: ShopHost, amount: Cents) -> dict[str, Any]:
+        pending = self._pending_card_request
+        if pending is None:
+            task = asyncio.create_task(self._run_card_request(shop, amount))
+            pending = _PendingCardRequest(shop=shop, amount=amount, task=task)
+            self._pending_card_request = pending
+
+        done, _ = await asyncio.wait({pending.task}, timeout=self._confirm_poll_s)
+        if pending.task not in done:
+            return {
+                "status": "awaiting_confirmation",
+                "shop": pending.shop,
+                "amount_sgd": format_sgd(pending.amount),
+                "message": (
+                    f"Waiting for the human to confirm the total for {pending.shop} in the browser. "
+                    f"Call request_card again with shop={pending.shop!r} and "
+                    f"amount_sgd={format_sgd(pending.amount)} to wait for the decision."
+                ),
+            }
+
+        if self._pending_card_request is pending:
+            self._pending_card_request = None
+        return pending.task.result()
+
+    async def _run_card_request(self, shop: ShopHost, amount: Cents) -> dict[str, Any]:
+        now = self._clock()
+        gate = self._load_usable_mandate(
+            now=now,
+            merchant=shop,
+            deny_event="card_request_denied",
+        )
+        if isinstance(gate, dict):
+            return {**gate, "shop": shop}
+        record = gate
+
+        balance = self._chain.xsgd_balance(record.terms.agent_wallet)
+        decision = authorize(
+            record.terms,
+            record.state,
+            shop=shop,
+            total=amount,
+            balance=balance,
+            now=now,
+        )
+        if isinstance(decision, Denied):
+            self._audit.append(
+                "card_request_denied",
+                merchant=shop,
+                agent_wallet=record.terms.agent_wallet,
+                code=decision.code,
+                requested_cents=int(amount),
+                balance_cents=int(balance),
+            )
+            return {
+                "status": "denied",
+                "shop": shop,
+                "code": decision.code,
+                "message": decision.message,
+            }
+
+        self._audit.append(
+            "card_requested",
+            merchant=shop,
+            agent_wallet=record.terms.agent_wallet,
+            requested_cents=int(amount),
+        )
+        confirm_html = render_confirm_page(
+            shop=shop,
+            requested=amount,
+            per_purchase_cap=record.terms.per_purchase_cap,
+            balance=balance,
+        )
+        try:
+            raw_answer = await self._browser.ask_amount(confirm_html, timeout_s=CONFIRM_TIMEOUT_S)
+        except TimeoutError:
+            self._audit.append(
+                "card_request_expired",
+                merchant=shop,
+                agent_wallet=record.terms.agent_wallet,
+                requested_cents=int(amount),
+            )
+            return {
+                "status": "expired",
+                "shop": shop,
+                "message": f"Card confirmation for {shop} expired before the human responded.",
+            }
+
+        if raw_answer is None:
+            self._audit.append(
+                "card_request_declined",
+                merchant=shop,
+                agent_wallet=record.terms.agent_wallet,
+                requested_cents=int(amount),
+            )
+            return {
+                "status": "declined",
+                "shop": shop,
+                "message": f"Human declined the card request for {shop}.",
+            }
+
+        try:
+            confirmed = sgd_to_cents(raw_answer)
+        except ValueError:
+            self._audit.append(
+                "card_request_denied",
+                merchant=shop,
+                agent_wallet=record.terms.agent_wallet,
+                code="invalid_amount",
+                requested_cents=int(amount),
+            )
+            return {
+                "status": "denied",
+                "shop": shop,
+                "code": "invalid_amount",
+                "message": f"Confirmed amount {raw_answer!r} is not a valid SGD amount.",
+            }
+
+        async with self._checkout_lock:
+            fresh_now = self._clock()
+            fresh_gate = self._load_usable_mandate(
+                now=fresh_now,
+                merchant=shop,
+                deny_event="card_request_denied",
+            )
+            if isinstance(fresh_gate, dict):
+                return {**fresh_gate, "shop": shop}
+            fresh_record = fresh_gate
+
+            fresh_balance = self._chain.xsgd_balance(fresh_record.terms.agent_wallet)
+            fresh_decision = authorize(
+                fresh_record.terms,
+                fresh_record.state,
+                shop=shop,
+                total=confirmed,
+                balance=fresh_balance,
+                now=fresh_now,
+            )
+            match fresh_decision:
+                case Denied(code=code, message=message):
+                    self._audit.append(
+                        "card_request_denied",
+                        merchant=shop,
+                        agent_wallet=fresh_record.terms.agent_wallet,
+                        code=code,
+                        requested_cents=int(amount),
+                        confirmed_cents=int(confirmed),
+                        balance_cents=int(fresh_balance),
+                    )
+                    return {
+                        "status": "denied",
+                        "shop": shop,
+                        "code": code,
+                        "message": message,
+                        "total_sgd": format_sgd(confirmed),
+                    }
+                case Approved(card_amount=card_amount):
+                    pass
+
+            self._audit.append(
+                "card_request_confirmed",
+                merchant=shop,
+                agent_wallet=fresh_record.terms.agent_wallet,
+                requested_cents=int(amount),
+                confirmed_cents=int(confirmed),
+                card_amount_cents=int(card_amount),
+            )
+
+            issued_or_error = await self._issue_and_show_card(
+                record=fresh_record,
+                merchant_label=shop,
+                total=confirmed,
+                card_amount=card_amount,
+            )
+            if isinstance(issued_or_error, dict):
+                return {**issued_or_error, "shop": shop}
+
+            self._added_items = {
+                merchant: items
+                for merchant, items in self._added_items.items()
+                if not is_same_or_subdomain(shop, merchant.shop)
+            }
+
+            return {
+                "status": "ready_for_human_review",
+                "shop": shop,
+                "total_sgd": format_sgd(confirmed),
+                "card_amount_sgd": format_sgd(card_amount),
+                "settlement_tx": issued_or_error.settlement_tx,
+                "message": (
+                    f"The one-time card for {shop} is shown in a browser tab. "
+                    "Type the card details into the shop's checkout and place the order manually."
+                ),
+            }
+
     async def checkout(
         self,
         confirm_under: Cents,
@@ -253,43 +590,14 @@ class Shop:
     ) -> dict[str, Any]:
         async with self._checkout_lock:
             now = self._clock()
-
-            try:
-                record = load_latest_mandate(
-                    self._state_dir,
-                    expected_treasury=self._treasury_address,
-                )
-            except MandateVerificationError as exc:
-                self._audit.append("checkout_denied", merchant=merchant.value, code="invalid_mandate")
-                return {
-                    "status": "denied",
-                    "code": "invalid_mandate",
-                    "message": str(exc),
-                }
-
-            if record is None:
-                return {
-                    "status": "denied",
-                    "code": "no_mandate",
-                    "message": "No mandate found. Run 'mandate-gateway mandate create' first.",
-                }
-
-            if record.state.revoked_at is not None:
-                self._audit.append(
-                    "checkout_denied",
-                    merchant=merchant.value,
-                    agent_wallet=record.terms.agent_wallet,
-                    code="revoked",
-                )
-                return {
-                    "status": "denied",
-                    "code": "revoked",
-                    "message": "Mandate has been revoked.",
-                }
-
-            reconcile_block = self._reconcile_unsettled_payments(record.terms.agent_wallet, now)
-            if reconcile_block is not None:
-                return reconcile_block
+            gate = self._load_usable_mandate(
+                now=now,
+                merchant=merchant.value,
+                deny_event="checkout_denied",
+            )
+            if isinstance(gate, dict):
+                return gate
+            record = gate
 
             expected_items = list(self._added_items.get(merchant, {}).items())
             merchant_impl = self._merchants[merchant]
@@ -354,73 +662,15 @@ class Shop:
                 confirm_under_cents=int(confirm_under),
             )
 
-            signed_nonce: str | None = None
-
-            def _on_signed(nonce: str, valid_before: int) -> None:
-                nonlocal signed_nonce
-                signed_nonce = nonce
-                self._audit.append(
-                    "payment_signed",
-                    agent_wallet=record.terms.agent_wallet,
-                    merchant=merchant.value,
-                    nonce=nonce,
-                    valid_before=valid_before,
-                    card_amount_cents=int(card_amount),
-                )
-
-            try:
-                issued = await self._issuer.issue_card(
-                    agent_private_key=record.state.agent_private_key,
-                    card_amount=card_amount,
-                    cardholder_name=self._cardholder_name,
-                    on_signed=_on_signed,
-                )
-            except CardIssueFailed as exc:
-                if signed_nonce is not None:
-                    self._audit.append(
-                        "payment_failed",
-                        agent_wallet=record.terms.agent_wallet,
-                        nonce=signed_nonce,
-                        error=str(exc),
-                    )
-                else:
-                    self._audit.append(
-                        "card_issue_failed",
-                        agent_wallet=record.terms.agent_wallet,
-                        error=str(exc),
-                    )
-                return {
-                    "status": "error",
-                    "code": "card_issue_failed",
-                    "message": str(exc),
-                }
-            except CardIssueUnknown as exc:
-                self._audit.append(
-                    "payment_unknown",
-                    agent_wallet=record.terms.agent_wallet,
-                    nonce=exc.nonce,
-                    valid_before=exc.valid_before,
-                    error=str(exc),
-                )
-                return {
-                    "status": "error",
-                    "code": "payment_unknown",
-                    "message": str(exc),
-                    "nonce": exc.nonce,
-                    "valid_before": exc.valid_before,
-                }
-
-            self._audit.append(
-                "card_issued",
-                agent_wallet=record.terms.agent_wallet,
-                merchant=merchant.value,
-                nonce=signed_nonce or "",
-                card_opaque_id=issued.card_opaque_id,
-                settlement_tx=issued.settlement_tx,
-                card_amount_cents=int(card_amount),
-                total_cents=int(total),
+            issued_or_error = await self._issue_and_show_card(
+                record=record,
+                merchant_label=merchant.value,
+                total=total,
+                card_amount=card_amount,
             )
-            await self._browser.show_card(issued.card_html)
+            if isinstance(issued_or_error, dict):
+                return issued_or_error
+
             self._added_items.pop(merchant, None)
 
             return {
@@ -428,7 +678,7 @@ class Shop:
                 "merchant": merchant.value,
                 "total_sgd": format_sgd(total),
                 "card_amount_sgd": format_sgd(card_amount),
-                "settlement_tx": issued.settlement_tx,
+                "settlement_tx": issued_or_error.settlement_tx,
                 "message": (
                     "Checkout is open and the one-time card is shown in a browser tab. "
                     "Review the order and complete payment manually."

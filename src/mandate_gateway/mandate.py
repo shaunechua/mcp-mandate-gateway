@@ -23,6 +23,7 @@ from mandate_gateway.domain import (
     MerchantId,
     ShopHost,
     format_sgd,
+    is_same_or_subdomain,
     parse_shop_host,
 )
 
@@ -55,12 +56,7 @@ class MandateTerms:
     def allows(self, shop: ShopHost) -> bool:
         if ANY_SHOP in self.merchants:
             return True
-        for allowed in self.merchants:
-            if "." not in allowed:
-                continue
-            if shop == allowed or shop.endswith(f".{allowed}"):
-                return True
-        return False
+        return any("." in allowed and is_same_or_subdomain(shop, allowed) for allowed in self.merchants)
 
     def summary(self) -> dict[str, Any]:
         return {

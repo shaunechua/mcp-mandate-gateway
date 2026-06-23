@@ -26,11 +26,13 @@ class BrowserSession:
         self._playwright: Playwright | None = None
         self._context: BrowserContext | None = None
         self._pages: dict[MerchantId, Page] = {}
+        self._reserved_pages: set[Page] = set()
         self._launch_lock = asyncio.Lock()
 
     def _handle_context_closed(self) -> None:
         self._context = None
         self._pages.clear()
+        self._reserved_pages.clear()
 
     async def _ensure_context(self) -> BrowserContext:
         async with self._launch_lock:
@@ -57,7 +59,7 @@ class BrowserSession:
         if existing is not None and not existing.is_closed():
             return existing
 
-        assigned = set(self._pages.values())
+        assigned = set(self._pages.values()) | self._reserved_pages
         reusable = next(
             (
                 candidate
@@ -72,9 +74,47 @@ class BrowserSession:
         self._pages[merchant] = page
         return page
 
+    async def ask_amount(self, html: str, *, timeout_s: float) -> str | None:
+        context = await self._ensure_context()
+        tab = await context.new_page()
+        self._reserved_pages.add(tab)
+        answer: asyncio.Future[str | None] = asyncio.get_running_loop().create_future()
+
+        def settle(value: object) -> None:
+            if answer.done():
+                return
+            answer.set_result(None if value is None else str(value))
+
+        def on_closed(_target: object) -> None:
+            settle(None)
+
+        tab.on("close", on_closed)
+        context.on("close", on_closed)
+        try:
+            await tab.expose_function("gatewayAnswer", settle)
+            await tab.set_content(html, wait_until="domcontentloaded")
+            await tab.bring_to_front()
+            return await asyncio.wait_for(answer, timeout=timeout_s)
+        except TimeoutError:
+            raise
+        except Exception:
+            if answer.done() and not answer.cancelled():
+                return answer.result()
+            raise
+        finally:
+            context.remove_listener("close", on_closed)
+            self._reserved_pages.discard(tab)
+            if not tab.is_closed():
+                try:
+                    await tab.close()
+                except Exception:
+                    pass
+
     async def show_card(self, card_html: str) -> None:
         context = await self._ensure_context()
         tab = await context.new_page()
+        self._reserved_pages.add(tab)
+        tab.on("close", lambda _p: self._reserved_pages.discard(tab))
         await tab.set_content(card_html, wait_until="domcontentloaded")
         await tab.bring_to_front()
 
@@ -85,6 +125,7 @@ class BrowserSession:
             self._context = None
             self._playwright = None
             self._pages.clear()
+            self._reserved_pages.clear()
         if context is not None:
             try:
                 await context.close()

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
 import json
 from pathlib import Path
 import time
@@ -13,7 +13,9 @@ from eth_account import Account
 import pytest
 
 from mandate_gateway.audit import AuditLog, AuditValid
+from mandate_gateway.confirm_page import render_confirm_page
 from mandate_gateway.domain import (
+    ANY_SHOP,
     AddResult,
     Added,
     Cents,
@@ -23,9 +25,10 @@ from mandate_gateway.domain import (
     Product,
     ProductRef,
     QuantityNotAllowed,
+    ShopHost,
 )
 from mandate_gateway.fuji import MockChain
-from mandate_gateway.mandate import create_mandate
+from mandate_gateway.mandate import create_mandate, mark_mandate_revoked
 from mandate_gateway.merchants.lazada import LazadaMerchant
 from mandate_gateway.server import create_server, validate_serve_environment
 from mandate_gateway.shop import Shop
@@ -35,12 +38,23 @@ NOW = 1_700_000_000
 
 
 class FakeBrowser:
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        ask_handler: Callable[[str, float], Awaitable[str | None]] | None = None,
+    ) -> None:
         self.shown_cards: list[str] = []
+        self.confirm_pages: list[str] = []
         self.closed = False
+        self._ask_handler = ask_handler
 
     async def page_for(self, merchant: MerchantId) -> object:
         return {"merchant": merchant}
+
+    async def ask_amount(self, html: str, *, timeout_s: float) -> str | None:
+        self.confirm_pages.append(html)
+        if self._ask_handler is None:
+            return None
+        return await self._ask_handler(html, timeout_s)
 
     async def show_card(self, card_html: str) -> None:
         self.shown_cards.append(card_html)
@@ -143,7 +157,11 @@ class UnknownOutcomeIssuer:
         raise CardIssueUnknown("network timeout", nonce=nonce, valid_before=valid_before)
 
 
-def _setup_mandate(tmp_path: Path) -> tuple[str, str]:
+def _setup_mandate(
+    tmp_path: Path,
+    *,
+    merchants: frozenset[ShopHost] = frozenset({ShopHost("lazada.sg")}),
+) -> tuple[str, str]:
     treasury = Account.create()
     record, _ = create_mandate(
         tmp_path,
@@ -151,6 +169,7 @@ def _setup_mandate(tmp_path: Path) -> tuple[str, str]:
         budget=Cents(2000),
         per_purchase_cap=Cents(1500),
         expires_at=NOW + 3600,
+        merchants=merchants,
         now=NOW,
     )
     return treasury.address, record.terms.agent_wallet
@@ -440,16 +459,20 @@ def test_serve_environment_guard_and_mcp_tool_registration(tmp_path: Path) -> No
         expires_at=int(time.time()) + 3600,
     )
 
+    async def _approve(_html: str, _timeout: float) -> str:
+        return "7.25"
+
     mock_server = create_server(
         environ={"MANDATE_GATEWAY_TREASURY": treasury.address, "MANDATE_GATEWAY_MODE": "mock"},
         state_dir=tmp_path,
-        browser=FakeBrowser(),
+        browser=FakeBrowser(_approve),
     )
     tools = asyncio.run(mock_server.list_tools())
     assert {tool.name for tool in tools} == {
         "search",
         "add_to_cart",
         "clear_cart",
+        "request_card",
         "checkout",
         "status",
     }
@@ -460,6 +483,16 @@ def test_serve_environment_guard_and_mcp_tool_registration(tmp_path: Path) -> No
     assert mock_status["mode"] == "mock"
     assert mock_status["mandate"]["status"] == "active"
     assert mock_status["mandate"]["remaining_balance_sgd"] == "10.00"
+
+    card_res = asyncio.run(
+        mock_server.call_tool("request_card", {"shop": "https://www.lazada.sg/cart", "amount_sgd": 7.0})
+    )
+    card_data = card_res.structured_content
+    assert card_data is not None
+    assert card_data["status"] == "ready_for_human_review"
+    assert card_data["shop"] == "lazada.sg"
+    assert card_data["total_sgd"] == "7.25"
+    assert card_data["card_amount_sgd"] == "8.00"
 
     live_server = create_server(
         environ={"MANDATE_GATEWAY_TREASURY": treasury.address},
@@ -472,3 +505,351 @@ def test_serve_environment_guard_and_mcp_tool_registration(tmp_path: Path) -> No
     assert live_status is not None
     assert live_status["mode"] == "live"
     assert live_status["mandate"]["remaining_balance_sgd"] == "7.00"
+
+
+def test_render_confirm_page_escapes_values_and_sets_bounds_and_links() -> None:
+    lazada_html = render_confirm_page(
+        shop=ShopHost("lazada.sg"),
+        requested=Cents(800),
+        per_purchase_cap=Cents(1500),
+        balance=Cents(2000),
+    )
+    assert "lazada.sg" in lazada_html
+    assert 'href="https://cart.lazada.sg/cart"' in lazada_html
+    assert 'target="_blank"' in lazada_html
+    assert 'rel="noopener"' in lazada_html
+    assert 'step="0.01"' in lazada_html
+    assert 'min="0.01"' in lazada_html
+    assert 'max="15.00"' in lazada_html
+    assert 'value="8.00"' in lazada_html
+    assert "S$5.00" in lazada_html
+    assert "window.gatewayAnswer" in lazada_html
+
+    other_html = render_confirm_page(
+        shop=ShopHost("shopee.sg"),
+        requested=Cents(600),
+        per_purchase_cap=Cents(1500),
+        balance=Cents(1000),
+    )
+    assert 'href="https://shopee.sg/"' in other_html
+    assert 'max="10.00"' in other_html
+
+    escaped_html = render_confirm_page(
+        shop=ShopHost('<script>alert("x")</script>'),
+        requested=Cents(500),
+        per_purchase_cap=Cents(1500),
+        balance=Cents(2000),
+    )
+    assert '<script>alert("x")</script>' not in escaped_html
+    assert "&lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt;" in escaped_html
+
+
+def test_request_card_approved_with_corrected_amount_issues_sized_card_and_hides_secrets(
+    tmp_path: Path,
+) -> None:
+    treasury_addr, _ = _setup_mandate(tmp_path)
+
+    async def confirm_higher(_html: str, _timeout: float) -> str:
+        return "12.30"
+
+    browser = FakeBrowser(confirm_higher)
+    issuer = CountingMockIssuer()
+    shop = Shop(
+        state_dir=tmp_path,
+        treasury_address=treasury_addr,
+        browser=browser,
+        chain=FakeChain(balance=Cents(2000)),
+        issuer=issuer,
+        clock=lambda: NOW,
+    )
+
+    result = asyncio.run(shop.request_card(ShopHost("lazada.sg"), Cents(800)))
+    assert result["status"] == "ready_for_human_review"
+    assert result["shop"] == "lazada.sg"
+    assert result["total_sgd"] == "12.30"
+    assert result["card_amount_sgd"] == "13.00"
+    assert result["settlement_tx"] == "0x" + "0" * 64
+
+    assert len(browser.confirm_pages) == 1
+    assert len(issuer.issued_cards) == 1
+    assert len(browser.shown_cards) == 1
+
+    issued = issuer.issued_cards[0]
+    serialized = json.dumps(result)
+    assert "card_html" not in result
+    assert "card_opaque_id" not in result
+    assert issued.card_opaque_id not in serialized
+    assert "DEMO MOCK CARD" not in serialized
+
+    audit = AuditLog(tmp_path / "audit.jsonl")
+    assert isinstance(audit.verify(), AuditValid)
+    entries = audit.read_entries()
+    assert [e.kind for e in entries] == [
+        "card_requested",
+        "card_request_confirmed",
+        "payment_signed",
+        "card_issued",
+    ]
+    assert entries[1].data["requested_cents"] == 800
+    assert entries[1].data["confirmed_cents"] == 1230
+    assert entries[2].data["merchant"] == "lazada.sg"
+    assert entries[3].data["merchant"] == "lazada.sg"
+    assert entries[3].data["card_amount_cents"] == 1300
+    assert entries[3].data["total_cents"] == 1230
+
+
+@pytest.mark.parametrize(
+    ("paid_shop", "answer", "cart_kept"),
+    [
+        ("lazada.sg", "8.00", False),
+        ("cart.lazada.sg", "8.00", False),
+        ("shopee.sg", "8.00", True),
+        ("lazada.sg", None, True),
+    ],
+)
+def test_request_card_forgets_session_cart_only_for_the_shop_it_paid(
+    tmp_path: Path, paid_shop: str, answer: str | None, cart_kept: bool
+) -> None:
+    treasury_addr, _ = _setup_mandate(tmp_path, merchants=frozenset({ANY_SHOP}))
+
+    async def respond(_html: str, _timeout: float) -> str | None:
+        return answer
+
+    shop = Shop(
+        state_dir=tmp_path,
+        treasury_address=treasury_addr,
+        browser=FakeBrowser(respond),
+        chain=FakeChain(balance=Cents(2000)),
+        issuer=CountingMockIssuer(),
+        merchants={MerchantId.LAZADA: AddOnlyLazada()},
+        clock=lambda: NOW,
+    )
+    asyncio.run(shop.add_to_cart(ProductRef(MerchantId.LAZADA, "13819554517"), qty=1))
+
+    asyncio.run(shop.request_card(ShopHost(paid_shop), Cents(800)))
+
+    assert ("lazada" in shop.status()["session_cart"]) is cart_kept
+
+
+def test_request_card_decline_and_expiry_issue_nothing(tmp_path: Path) -> None:
+    treasury_addr, _ = _setup_mandate(tmp_path)
+
+    async def decline(_html: str, _timeout: float) -> None:
+        return None
+
+    decline_issuer = CountingMockIssuer()
+    decline_browser = FakeBrowser(decline)
+    decline_shop = Shop(
+        state_dir=tmp_path,
+        treasury_address=treasury_addr,
+        browser=decline_browser,
+        chain=FakeChain(balance=Cents(2000)),
+        issuer=decline_issuer,
+        clock=lambda: NOW,
+    )
+
+    declined = asyncio.run(decline_shop.request_card(ShopHost("lazada.sg"), Cents(800)))
+    assert declined["status"] == "declined"
+    assert declined["shop"] == "lazada.sg"
+    assert decline_issuer.issued_cards == []
+    assert decline_browser.shown_cards == []
+
+    async def expire(_html: str, _timeout: float) -> str | None:
+        raise TimeoutError("timed out")
+
+    expire_issuer = CountingMockIssuer()
+    expire_browser = FakeBrowser(expire)
+    expire_shop = Shop(
+        state_dir=tmp_path,
+        treasury_address=treasury_addr,
+        browser=expire_browser,
+        chain=FakeChain(balance=Cents(2000)),
+        issuer=expire_issuer,
+        clock=lambda: NOW,
+    )
+
+    expired = asyncio.run(expire_shop.request_card(ShopHost("lazada.sg"), Cents(800)))
+    assert expired["status"] == "expired"
+    assert expired["shop"] == "lazada.sg"
+    assert expire_issuer.issued_cards == []
+    assert expire_browser.shown_cards == []
+
+    kinds = [entry.kind for entry in AuditLog(tmp_path / "audit.jsonl").read_entries()]
+    assert kinds == [
+        "card_requested",
+        "card_request_declined",
+        "card_requested",
+        "card_request_expired",
+    ]
+
+
+def test_request_card_shop_not_allowed_never_asks_human(tmp_path: Path) -> None:
+    treasury_addr, _ = _setup_mandate(tmp_path)
+
+    async def should_not_run(_html: str, _timeout: float) -> str:
+        raise AssertionError("ask_amount should not be called for a disallowed shop")
+
+    browser = FakeBrowser(should_not_run)
+    issuer = CountingMockIssuer()
+    shop = Shop(
+        state_dir=tmp_path,
+        treasury_address=treasury_addr,
+        browser=browser,
+        chain=FakeChain(balance=Cents(2000)),
+        issuer=issuer,
+        clock=lambda: NOW,
+    )
+
+    result = asyncio.run(shop.request_card(ShopHost("shopee.sg"), Cents(800)))
+    assert result["status"] == "denied"
+    assert result["code"] == "merchant_not_allowed"
+    assert result["shop"] == "shopee.sg"
+    assert browser.confirm_pages == []
+    assert issuer.issued_cards == []
+    kinds = [entry.kind for entry in AuditLog(tmp_path / "audit.jsonl").read_entries()]
+    assert kinds == ["card_request_denied"]
+
+
+def test_request_card_denies_confirmed_amount_over_cap_and_unparseable_amount(
+    tmp_path: Path,
+) -> None:
+    treasury_addr, _ = _setup_mandate(tmp_path)
+
+    async def over_cap(_html: str, _timeout: float) -> str:
+        return "16.00"
+
+    issuer = CountingMockIssuer()
+    shop = Shop(
+        state_dir=tmp_path,
+        treasury_address=treasury_addr,
+        browser=FakeBrowser(over_cap),
+        chain=FakeChain(balance=Cents(2000)),
+        issuer=issuer,
+        clock=lambda: NOW,
+    )
+    denied = asyncio.run(shop.request_card(ShopHost("lazada.sg"), Cents(800)))
+    assert denied["status"] == "denied"
+    assert denied["code"] == "over_per_purchase_cap"
+    assert denied["shop"] == "lazada.sg"
+    assert issuer.issued_cards == []
+
+    async def bogus(_html: str, _timeout: float) -> str:
+        return "twelve dollars"
+
+    bogus_shop = Shop(
+        state_dir=tmp_path,
+        treasury_address=treasury_addr,
+        browser=FakeBrowser(bogus),
+        chain=FakeChain(balance=Cents(2000)),
+        issuer=issuer,
+        clock=lambda: NOW,
+    )
+    invalid = asyncio.run(bogus_shop.request_card(ShopHost("lazada.sg"), Cents(800)))
+    assert invalid["status"] == "denied"
+    assert invalid["code"] == "invalid_amount"
+    assert invalid["shop"] == "lazada.sg"
+    assert issuer.issued_cards == []
+
+
+def test_request_card_denies_when_mandate_revoked_while_human_deciding(tmp_path: Path) -> None:
+    treasury_addr, agent_wallet = _setup_mandate(tmp_path)
+
+    async def revoke_then_approve(_html: str, _timeout: float) -> str:
+        mark_mandate_revoked(tmp_path, agent_wallet, revoked_at=NOW + 10)
+        return "8.00"
+
+    browser = FakeBrowser(revoke_then_approve)
+    issuer = CountingMockIssuer()
+    shop = Shop(
+        state_dir=tmp_path,
+        treasury_address=treasury_addr,
+        browser=browser,
+        chain=FakeChain(balance=Cents(2000)),
+        issuer=issuer,
+        clock=lambda: NOW + 15,
+    )
+
+    result = asyncio.run(shop.request_card(ShopHost("lazada.sg"), Cents(800)))
+    assert result["status"] == "denied"
+    assert result["code"] == "revoked"
+    assert result["shop"] == "lazada.sg"
+    assert issuer.issued_cards == []
+    assert browser.shown_cards == []
+
+
+def test_request_card_slow_human_returns_awaiting_then_delivers_one_outcome(
+    tmp_path: Path,
+) -> None:
+    async def run() -> None:
+        treasury_addr, _ = _setup_mandate(tmp_path)
+        release = asyncio.Event()
+
+        async def slow_human(_html: str, _timeout: float) -> str:
+            await release.wait()
+            return "9.25"
+
+        browser = FakeBrowser(slow_human)
+        issuer = CountingMockIssuer()
+        shop = Shop(
+            state_dir=tmp_path,
+            treasury_address=treasury_addr,
+            browser=browser,
+            chain=FakeChain(balance=Cents(2000)),
+            issuer=issuer,
+            clock=lambda: NOW,
+            confirm_poll_s=0.05,
+        )
+
+        first = await shop.request_card(ShopHost("lazada.sg"), Cents(800))
+        assert first["status"] == "awaiting_confirmation"
+        assert first["shop"] == "lazada.sg"
+        assert first["amount_sgd"] == "8.00"
+        assert len(browser.confirm_pages) == 1
+        assert issuer.issued_cards == []
+
+        different = await shop.request_card(ShopHost("shopee.sg"), Cents(600))
+        assert different["status"] == "awaiting_confirmation"
+        assert different["shop"] == "lazada.sg"
+        assert different["amount_sgd"] == "8.00"
+        assert len(browser.confirm_pages) == 1
+
+        release.set()
+        second = await shop.request_card(ShopHost("lazada.sg"), Cents(800))
+        assert second["status"] == "ready_for_human_review"
+        assert second["shop"] == "lazada.sg"
+        assert second["total_sgd"] == "9.25"
+        assert second["card_amount_sgd"] == "10.00"
+        assert len(browser.confirm_pages) == 1
+        assert len(issuer.issued_cards) == 1
+        assert len(browser.shown_cards) == 1
+
+    asyncio.run(run())
+
+
+def test_request_card_with_any_shop_mandate_allows_arbitrary_shop(tmp_path: Path) -> None:
+    treasury_addr, _ = _setup_mandate(tmp_path, merchants=frozenset({ANY_SHOP}))
+
+    async def approve(_html: str, _timeout: float) -> str:
+        return "7.50"
+
+    browser = FakeBrowser(approve)
+    issuer = CountingMockIssuer()
+    shop = Shop(
+        state_dir=tmp_path,
+        treasury_address=treasury_addr,
+        browser=browser,
+        chain=FakeChain(balance=Cents(2000)),
+        issuer=issuer,
+        clock=lambda: NOW,
+    )
+
+    result = asyncio.run(shop.request_card(ShopHost("shopee.sg"), Cents(700)))
+    assert result["status"] == "ready_for_human_review"
+    assert result["shop"] == "shopee.sg"
+    assert result["total_sgd"] == "7.50"
+    assert result["card_amount_sgd"] == "8.00"
+    assert len(issuer.issued_cards) == 1
+
+    entries = AuditLog(tmp_path / "audit.jsonl").read_entries()
+    assert entries[-1].kind == "card_issued"
+    assert entries[-1].data["merchant"] == "shopee.sg"
