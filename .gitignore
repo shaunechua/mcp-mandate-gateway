@@ -12,3 +12,4 @@ wheels/
 .env
 .claude
 .mcp.json
+docs/
