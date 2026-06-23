@@ -12,8 +12,11 @@ from pathlib import Path
 import re
 from typing import Literal, NewType
 import unicodedata
+from urllib.parse import urlsplit
 
 Cents = NewType("Cents", int)
+ShopHost = NewType("ShopHost", str)
+ANY_SHOP = ShopHost("any")
 type GatewayMode = Literal["live", "mock"]
 
 XSGD_UNITS_PER_CENT = 10_000
@@ -26,6 +29,8 @@ _PRODUCT_REF_RE = re.compile(
     r"^(?P<merchant>[a-z]+):(?P<item_id>[0-9]+)(?::(?P<variant_id>[0-9]+))?\Z"
 )
 _DIGITS_RE = re.compile(r"^[0-9]+\Z")
+_DNS_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\Z")
+_DNS_TLD_RE = re.compile(r"^[a-z]{2,63}\Z")
 _WHITESPACE_RE = re.compile(r"\s+")
 _ZERO_WIDTH_CODEPOINTS = frozenset({
     "\u200b",
@@ -40,6 +45,41 @@ _ZERO_WIDTH_CODEPOINTS = frozenset({
 
 class MerchantId(StrEnum):
     LAZADA = "lazada"
+
+    @property
+    def shop(self) -> ShopHost:
+        if self is MerchantId.LAZADA:
+            return ShopHost("lazada.sg")
+        raise ValueError(f"No shop host configured for merchant: {self!r}")
+
+
+def parse_shop_host(raw: str) -> ShopHost:
+    if not isinstance(raw, str):
+        raise ValueError("Shop host must be a string")
+    if any(ch in raw for ch in "\r\n\t\v\f"):
+        raise ValueError(f"Invalid shop host: {raw!r}")
+    text = raw.strip(" ")
+    if not text:
+        raise ValueError("Shop host must be non-empty")
+
+    if text.lower().startswith(("http://", "https://")):
+        parsed = urlsplit(text)
+        host = parsed.netloc
+        if not host or "@" in host or ":" in host:
+            raise ValueError(f"Invalid shop URL host: {raw!r}")
+    else:
+        host = text
+
+    host = host.lower().removeprefix("www.")
+    if not host or len(host) > 253 or "." not in host:
+        raise ValueError(f"Invalid shop host: {raw!r}")
+
+    labels = host.split(".")
+    if not all(_DNS_LABEL_RE.match(label) for label in labels[:-1]):
+        raise ValueError(f"Invalid shop host: {raw!r}")
+    if not _DNS_TLD_RE.match(labels[-1]):
+        raise ValueError(f"Invalid shop host TLD: {raw!r}")
+    return ShopHost(host)
 
 
 class StoreBadge(StrEnum):

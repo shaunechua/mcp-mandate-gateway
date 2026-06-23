@@ -6,17 +6,23 @@ import json
 from pathlib import Path
 
 from eth_account import Account
+from eth_account.messages import encode_typed_data
 import pytest
 
-from mandate_gateway.domain import Cents, MerchantId
+from mandate_gateway.domain import ANY_SHOP, Cents, MerchantId, ShopHost
 from mandate_gateway.mandate import (
     ActiveMandateExistsError,
+    MandateRecord,
+    MandateState,
+    MandateTerms,
     MandateVerificationError,
+    build_mandate_typed_data,
     create_mandate,
     load_latest_mandate,
     mandate_file_path,
     mark_mandate_revoked,
     read_mandate_file,
+    save_new_mandate,
 )
 from mandate_gateway.policy import Denied, authorize
 
@@ -81,7 +87,7 @@ def test_revoked_mandate_is_reported_revoked_not_tampered(tmp_path: Path) -> Non
     decision = authorize(
         latest.terms,
         latest.state,
-        merchant=MerchantId.LAZADA,
+        shop=MerchantId.LAZADA.shop,
         total=Cents(800),
         confirm_under=Cents(1000),
         balance=Cents(2000),
@@ -162,3 +168,109 @@ def test_create_validates_cap_and_budget_bounds(
             expires_at=NOW + 3600,
             now=NOW,
         )
+
+
+def test_legacy_lazada_mandate_file_loads_verifies_revokes_and_matches_no_shop(
+    tmp_path: Path,
+) -> None:
+    treasury = Account.create()
+    agent = Account.create()
+    terms = MandateTerms(
+        treasury=treasury.address,
+        agent_wallet=agent.address,
+        merchants=frozenset({ShopHost("lazada")}),
+        per_purchase_cap=Cents(1500),
+        budget=Cents(2000),
+        expires_at=NOW + 3600,
+        nonce="0x" + "ab" * 32,
+    )
+    signable = encode_typed_data(full_message=build_mandate_typed_data(terms))
+    signature = "0x" + treasury.sign_message(signable).signature.hex()
+    record = MandateRecord(
+        terms=terms,
+        state=MandateState(
+            signature=signature,
+            revoked_at=None,
+            agent_private_key="0x" + agent.key.hex(),
+            created_at=NOW,
+        ),
+    )
+    save_new_mandate(tmp_path, record)
+
+    loaded = load_latest_mandate(tmp_path, expected_treasury=treasury.address)
+    assert loaded is not None
+    assert loaded.terms.merchants == frozenset({ShopHost("lazada")})
+    assert not loaded.terms.allows(ShopHost("lazada.sg"))
+    assert not loaded.terms.allows(ShopHost("cart.lazada"))
+
+    decision = authorize(
+        loaded.terms,
+        loaded.state,
+        shop=ShopHost("lazada.sg"),
+        total=Cents(800),
+        balance=Cents(2000),
+        now=NOW + 10,
+    )
+    assert isinstance(decision, Denied)
+    assert decision.code == "merchant_not_allowed"
+
+    revoked = mark_mandate_revoked(tmp_path, agent.address, revoked_at=NOW + 20)
+    assert revoked.state.revoked_at == NOW + 20
+    reloaded = load_latest_mandate(tmp_path, expected_treasury=treasury.address)
+    assert reloaded is not None
+    assert reloaded.state.revoked_at == NOW + 20
+
+
+@pytest.mark.parametrize(
+    "bad_shop",
+    [
+        ShopHost("lazada"),
+        ShopHost("www.lazada.sg"),
+        ShopHost("LAZADA.SG"),
+        ShopHost("https://lazada.sg"),
+        ShopHost("127.0.0.1"),
+        ShopHost(""),
+    ],
+)
+def test_create_mandate_rejects_unnormalized_or_invalid_shop_entries(
+    tmp_path: Path,
+    bad_shop: ShopHost,
+) -> None:
+    treasury = Account.create()
+    with pytest.raises(ValueError):
+        create_mandate(
+            tmp_path,
+            treasury_private_key=treasury.key.hex(),
+            budget=Cents(2000),
+            per_purchase_cap=Cents(1500),
+            expires_at=NOW + 3600,
+            merchants=frozenset({bad_shop}),
+            now=NOW,
+        )
+
+
+def test_create_mandate_accepts_any_shop_and_defaults_to_lazada_sg(tmp_path: Path) -> None:
+    treasury = Account.create()
+    default_rec, _ = create_mandate(
+        tmp_path / "default",
+        treasury_private_key=treasury.key.hex(),
+        budget=Cents(2000),
+        per_purchase_cap=Cents(1500),
+        expires_at=NOW + 3600,
+        now=NOW,
+    )
+    assert default_rec.terms.merchants == frozenset({ShopHost("lazada.sg")})
+
+    any_rec, _ = create_mandate(
+        tmp_path / "any",
+        treasury_private_key=treasury.key.hex(),
+        budget=Cents(2000),
+        per_purchase_cap=Cents(1500),
+        expires_at=NOW + 3600,
+        merchants=frozenset({ANY_SHOP}),
+        now=NOW,
+    )
+    loaded = load_latest_mandate(tmp_path / "any", expected_treasury=treasury.address)
+    assert loaded is not None
+    assert loaded.terms.merchants == frozenset({ANY_SHOP})
+    assert loaded.terms.allows(ShopHost("shopee.sg"))

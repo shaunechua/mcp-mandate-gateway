@@ -7,7 +7,7 @@ from eth_account.signers.local import LocalAccount
 import pytest
 
 from mandate_gateway import cli
-from mandate_gateway.domain import Cents
+from mandate_gateway.domain import ANY_SHOP, Cents, ShopHost
 from mandate_gateway.mandate import list_mandates
 
 
@@ -70,3 +70,29 @@ def test_replacing_a_mandate_returns_old_funds_and_funds_the_new_wallet(
     assert _FakeFuji.balances[old.terms.agent_wallet] == 0
     assert _FakeFuji.balances[new.terms.agent_wallet] == 1000
     assert _FakeFuji.balances[treasury.address] == 0
+
+
+def test_mandate_create_shops_flag_and_printed_output(
+    tmp_path: Path, treasury: LocalAccount, capsys: pytest.CaptureFixture[str]
+) -> None:
+    base = ["mandate", "create", "--budget", "10", "--per-purchase", "10", "--ttl-hours", "4"]
+
+    assert cli.main(base) == 0
+    out = capsys.readouterr().out
+    assert "lazada.sg" in out
+    assert list_mandates(tmp_path)[0].terms.merchants == frozenset({ShopHost("lazada.sg")})
+
+    assert cli.main([*base, "--replace", "--shops", "https://www.shopee.sg/cart, Amazon.SG"]) == 0
+    out = capsys.readouterr().out
+    assert "amazon.sg, shopee.sg" in out
+    assert list_mandates(tmp_path)[0].terms.merchants == frozenset(
+        {ShopHost("amazon.sg"), ShopHost("shopee.sg")}
+    )
+
+    assert cli.main([*base, "--replace", "--shops", "any"]) == 0
+    out = capsys.readouterr().out
+    assert "any" in out
+    assert list_mandates(tmp_path)[0].terms.merchants == frozenset({ANY_SHOP})
+
+    assert cli.main([*base, "--replace", "--shops", "any,lazada.sg"]) == 1
+    assert capsys.readouterr().err

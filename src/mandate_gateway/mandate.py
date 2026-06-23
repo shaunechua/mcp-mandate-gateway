@@ -15,7 +15,16 @@ from eth_account.messages import encode_typed_data
 from eth_typing import ChecksumAddress
 from web3 import Web3
 
-from mandate_gateway.domain import Cents, MAX_CARD_CENTS, MIN_CARD_CENTS, MerchantId, format_sgd
+from mandate_gateway.domain import (
+    ANY_SHOP,
+    Cents,
+    MAX_CARD_CENTS,
+    MIN_CARD_CENTS,
+    MerchantId,
+    ShopHost,
+    format_sgd,
+    parse_shop_host,
+)
 
 FUJI_CHAIN_ID = 43113
 MANDATE_DOMAIN_NAME = "MandateGateway"
@@ -34,19 +43,29 @@ class ActiveMandateExistsError(Exception):
 class MandateTerms:
     treasury: str
     agent_wallet: str
-    merchants: frozenset[MerchantId]
+    merchants: frozenset[ShopHost]
     per_purchase_cap: Cents
     budget: Cents
     expires_at: int
     nonce: str
 
     def serialized_merchants(self) -> str:
-        return ",".join(sorted(m.value for m in self.merchants))
+        return ",".join(sorted(self.merchants))
+
+    def allows(self, shop: ShopHost) -> bool:
+        if ANY_SHOP in self.merchants:
+            return True
+        for allowed in self.merchants:
+            if "." not in allowed:
+                continue
+            if shop == allowed or shop.endswith(f".{allowed}"):
+                return True
+        return False
 
     def summary(self) -> dict[str, Any]:
         return {
             "agent_wallet": self.agent_wallet,
-            "merchants": sorted(m.value for m in self.merchants),
+            "merchants": sorted(self.merchants),
             "budget_sgd": format_sgd(self.budget),
             "per_purchase_cap_sgd": format_sgd(self.per_purchase_cap),
             "expires_at": self.expires_at,
@@ -83,7 +102,14 @@ def validate_mandate_terms(terms: MandateTerms) -> None:
     normalize_address(terms.treasury)
     normalize_address(terms.agent_wallet)
     if not terms.merchants:
-        raise ValueError("Mandate must allow at least one merchant")
+        raise ValueError("Mandate must allow at least one shop")
+    for entry in terms.merchants:
+        if entry == ANY_SHOP:
+            continue
+        if not isinstance(entry, str) or parse_shop_host(entry) != entry:
+            raise ValueError(
+                f"Mandate shop entry must be 'any' or a normalized shop host: {entry!r}"
+            )
     cap = int(terms.per_purchase_cap)
     budget = int(terms.budget)
     if budget < int(MIN_CARD_CENTS):
@@ -188,7 +214,7 @@ def _serialize_record(record: MandateRecord) -> dict[str, Any]:
         "terms": {
             "treasury": normalize_address(record.terms.treasury),
             "agent_wallet": normalize_address(record.terms.agent_wallet),
-            "merchants": sorted(m.value for m in record.terms.merchants),
+            "merchants": sorted(record.terms.merchants),
             "per_purchase_cap": int(record.terms.per_purchase_cap),
             "budget": int(record.terms.budget),
             "expires_at": int(record.terms.expires_at),
@@ -213,9 +239,11 @@ def _deserialize_record(raw: dict[str, Any]) -> MandateRecord:
 
     try:
         merchants_list = terms_raw["merchants"]
-        if not isinstance(merchants_list, list):
-            raise ValueError("merchants must be a list")
-        merchants = frozenset(MerchantId(item) for item in merchants_list)
+        if not isinstance(merchants_list, list) or not all(
+            isinstance(item, str) for item in merchants_list
+        ):
+            raise ValueError("merchants must be a list of strings")
+        merchants = frozenset(ShopHost(item) for item in merchants_list)
         terms = MandateTerms(
             treasury=normalize_address(terms_raw["treasury"]),
             agent_wallet=normalize_address(terms_raw["agent_wallet"]),
@@ -316,7 +344,7 @@ def create_mandate(
     budget: Cents,
     per_purchase_cap: Cents,
     expires_at: int,
-    merchants: frozenset[MerchantId] = frozenset({MerchantId.LAZADA}),
+    merchants: frozenset[ShopHost] = frozenset({MerchantId.LAZADA.shop}),
     replace_existing: bool = False,
     now: int | None = None,
 ) -> tuple[MandateRecord, list[MandateRecord]]:

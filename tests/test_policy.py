@@ -4,18 +4,28 @@ from __future__ import annotations
 
 import pytest
 
-from mandate_gateway.domain import Cents, MerchantId, Product, ProductRef, sgd_to_cents
+from mandate_gateway.domain import (
+    ANY_SHOP,
+    Cents,
+    MerchantId,
+    Product,
+    ProductRef,
+    ShopHost,
+    parse_shop_host,
+    sgd_to_cents,
+)
 from mandate_gateway.mandate import MandateState, MandateTerms
 from mandate_gateway.policy import Approved, Denied, authorize
 
 TREASURY = "0x71D41559B55920603298e74Dd4777eaD1f0Ae03b"
 AGENT = "0x99a2B2962a6AC463FBe04664027Fdb3F68bd4Cc8"
 NOW = 1_700_000_000
+LAZADA_SHOP = MerchantId.LAZADA.shop
 
 
 def _make_terms(
     *,
-    merchants: frozenset[MerchantId] = frozenset({MerchantId.LAZADA}),
+    merchants: frozenset[ShopHost] = frozenset({LAZADA_SHOP}),
     per_purchase_cap: Cents = Cents(2000),
     budget: Cents = Cents(3000),
     expires_at: int = NOW + 3600,
@@ -42,7 +52,7 @@ def test_authorize_approved_and_card_sizing() -> None:
     low = authorize(
         terms,
         state,
-        merchant=MerchantId.LAZADA,
+        shop=LAZADA_SHOP,
         total=Cents(167),
         confirm_under=Cents(500),
         balance=Cents(3000),
@@ -53,7 +63,7 @@ def test_authorize_approved_and_card_sizing() -> None:
     mid = authorize(
         terms,
         state,
-        merchant=MerchantId.LAZADA,
+        shop=LAZADA_SHOP,
         total=Cents(1230),
         confirm_under=Cents(1500),
         balance=Cents(3000),
@@ -64,7 +74,7 @@ def test_authorize_approved_and_card_sizing() -> None:
     over_max = authorize(
         terms,
         state,
-        merchant=MerchantId.LAZADA,
+        shop=LAZADA_SHOP,
         total=Cents(3001),
         confirm_under=Cents(3500),
         balance=Cents(5000),
@@ -81,7 +91,7 @@ def test_authorize_denies_invalid_amount() -> None:
     zero_total = authorize(
         terms,
         state,
-        merchant=MerchantId.LAZADA,
+        shop=LAZADA_SHOP,
         total=Cents(0),
         confirm_under=Cents(1000),
         balance=Cents(3000),
@@ -93,7 +103,7 @@ def test_authorize_denies_invalid_amount() -> None:
     non_positive_ceiling = authorize(
         terms,
         state,
-        merchant=MerchantId.LAZADA,
+        shop=LAZADA_SHOP,
         total=Cents(500),
         confirm_under=Cents(0),
         balance=Cents(3000),
@@ -107,7 +117,7 @@ def test_authorize_denies_revoked() -> None:
     decision = authorize(
         _make_terms(),
         _make_state(revoked_at=NOW - 1),
-        merchant=MerchantId.LAZADA,
+        shop=LAZADA_SHOP,
         total=Cents(800),
         confirm_under=Cents(1000),
         balance=Cents(3000),
@@ -121,7 +131,7 @@ def test_authorize_denies_expired() -> None:
     decision = authorize(
         _make_terms(expires_at=NOW),
         _make_state(),
-        merchant=MerchantId.LAZADA,
+        shop=LAZADA_SHOP,
         total=Cents(800),
         confirm_under=Cents(1000),
         balance=Cents(3000),
@@ -135,7 +145,7 @@ def test_authorize_denies_merchant_not_allowed() -> None:
     decision = authorize(
         _make_terms(merchants=frozenset()),
         _make_state(),
-        merchant=MerchantId.LAZADA,
+        shop=LAZADA_SHOP,
         total=Cents(800),
         confirm_under=Cents(1000),
         balance=Cents(3000),
@@ -149,7 +159,7 @@ def test_authorize_denies_over_ceiling_at_exact_boundary() -> None:
     decision = authorize(
         _make_terms(),
         _make_state(),
-        merchant=MerchantId.LAZADA,
+        shop=LAZADA_SHOP,
         total=Cents(1000),
         confirm_under=Cents(1000),
         balance=Cents(3000),
@@ -163,7 +173,7 @@ def test_authorize_denies_card_over_ceiling_for_small_total_with_low_ceiling() -
     decision = authorize(
         _make_terms(),
         _make_state(),
-        merchant=MerchantId.LAZADA,
+        shop=LAZADA_SHOP,
         total=Cents(167),
         confirm_under=Cents(300),
         balance=Cents(3000),
@@ -175,11 +185,48 @@ def test_authorize_denies_card_over_ceiling_for_small_total_with_low_ceiling() -
     assert "5.00" in decision.message
 
 
+def test_authorize_without_confirm_under_skips_ceiling_checks() -> None:
+    terms = _make_terms(per_purchase_cap=Cents(1500), budget=Cents(3000))
+    state = _make_state()
+
+    approved = authorize(
+        terms,
+        state,
+        shop=ShopHost("cart.lazada.sg"),
+        total=Cents(167),
+        balance=Cents(3000),
+        now=NOW,
+    )
+    assert approved == Approved(card_amount=Cents(500))
+
+    over_cap = authorize(
+        terms,
+        state,
+        shop=LAZADA_SHOP,
+        total=Cents(1501),
+        balance=Cents(3000),
+        now=NOW,
+    )
+    assert isinstance(over_cap, Denied)
+    assert over_cap.code == "over_per_purchase_cap"
+
+    non_positive = authorize(
+        terms,
+        state,
+        shop=LAZADA_SHOP,
+        total=Cents(0),
+        balance=Cents(3000),
+        now=NOW,
+    )
+    assert isinstance(non_positive, Denied)
+    assert non_positive.code == "invalid_amount"
+
+
 def test_authorize_denies_over_per_purchase_cap() -> None:
     decision = authorize(
         _make_terms(per_purchase_cap=Cents(1000), budget=Cents(3000)),
         _make_state(),
-        merchant=MerchantId.LAZADA,
+        shop=LAZADA_SHOP,
         total=Cents(1050),
         confirm_under=Cents(1500),
         balance=Cents(3000),
@@ -193,7 +240,7 @@ def test_authorize_denies_insufficient_balance() -> None:
     decision = authorize(
         _make_terms(per_purchase_cap=Cents(2000), budget=Cents(3000)),
         _make_state(),
-        merchant=MerchantId.LAZADA,
+        shop=LAZADA_SHOP,
         total=Cents(1230),
         confirm_under=Cents(1500),
         balance=Cents(1200),
@@ -201,6 +248,79 @@ def test_authorize_denies_insufficient_balance() -> None:
     )
     assert isinstance(decision, Denied)
     assert decision.code == "insufficient_balance"
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("lazada.sg", ShopHost("lazada.sg")),
+        ("WWW.LAZADA.SG", ShopHost("lazada.sg")),
+        ("https://www.lazada.sg/products/item.html?x=1", ShopHost("lazada.sg")),
+        ("HTTP://Cart.Lazada.SG/cart", ShopHost("cart.lazada.sg")),
+        ("fairprice.com.sg", ShopHost("fairprice.com.sg")),
+        ("  shopee.sg  ", ShopHost("shopee.sg")),
+    ],
+)
+def test_parse_shop_host_accepts_hosts_and_http_urls(raw: str, expected: ShopHost) -> None:
+    assert parse_shop_host(raw) == expected
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "",
+        "   ",
+        "any",
+        "ANY",
+        "localhost",
+        "lazada",
+        "www.",
+        "www.com",
+        "127.0.0.1",
+        "https://127.0.0.1/cart",
+        "[::1]",
+        "https://[::1]/cart",
+        "lazada.sg:443",
+        "https://lazada.sg:443/cart",
+        "https://lazada.sg:/",
+        "user@lazada.sg",
+        "https://user:pass@lazada.sg/cart",
+        "https://@lazada.sg/",
+        "café.sg",
+        "https://münchen.de/",
+        "ftp://lazada.sg",
+        "lazada.sg/cart",
+        "-lazada.sg",
+        "lazada-.sg",
+        "a..b.sg",
+        ".lazada.sg",
+        "lazada.sg.",
+        "lazada.sg\n",
+        "https://",
+        "shop.x",
+    ],
+)
+def test_parse_shop_host_rejects_invalid_values(bad: str) -> None:
+    with pytest.raises(ValueError):
+        parse_shop_host(bad)
+
+
+def test_mandate_terms_allows_exact_subdomain_and_any() -> None:
+    lazada_only = _make_terms(merchants=frozenset({ShopHost("lazada.sg")}))
+    assert lazada_only.allows(ShopHost("lazada.sg"))
+    assert lazada_only.allows(ShopHost("cart.lazada.sg"))
+    assert lazada_only.allows(ShopHost("a.b.lazada.sg"))
+    assert not lazada_only.allows(ShopHost("evil-lazada.sg"))
+    assert not lazada_only.allows(ShopHost("lazada.sg.evil.com"))
+    assert not lazada_only.allows(ShopHost("shopee.sg"))
+
+    any_terms = _make_terms(merchants=frozenset({ANY_SHOP}))
+    assert any_terms.allows(ShopHost("shopee.sg"))
+    assert any_terms.allows(ShopHost("amazon.sg"))
+
+    legacy = _make_terms(merchants=frozenset({ShopHost("lazada")}))
+    assert not legacy.allows(ShopHost("lazada.sg"))
+    assert not legacy.allows(ShopHost("sub.lazada"))
 
 
 def test_product_ref_roundtrip_and_strict_decode() -> None:

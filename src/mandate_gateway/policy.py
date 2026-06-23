@@ -9,7 +9,7 @@ from mandate_gateway.domain import (
     Cents,
     MAX_CARD_CENTS,
     MIN_CARD_CENTS,
-    MerchantId,
+    ShopHost,
     format_sgd,
 )
 from mandate_gateway.mandate import MandateState, MandateTerms
@@ -44,16 +44,20 @@ def authorize(
     terms: MandateTerms,
     state: MandateState,
     *,
-    merchant: MerchantId,
+    shop: ShopHost,
     total: Cents,
-    confirm_under: Cents,
     balance: Cents,
     now: int,
+    confirm_under: Cents | None = None,
 ) -> Approved | Denied:
-    if int(total) <= 0 or int(confirm_under) <= 0:
+    if int(total) <= 0 or (confirm_under is not None and int(confirm_under) <= 0):
         return Denied(
             code="invalid_amount",
-            message="Checkout total and confirm_under ceiling must both be positive.",
+            message=(
+                "Checkout total and confirm_under ceiling must both be positive."
+                if confirm_under is not None
+                else "Amount must be positive."
+            ),
         )
 
     if state.revoked_at is not None:
@@ -68,13 +72,13 @@ def authorize(
             message="Mandate has expired.",
         )
 
-    if merchant not in terms.merchants:
+    if not terms.allows(shop):
         return Denied(
             code="merchant_not_allowed",
-            message=f"Merchant {merchant.value} is not allowed by the active mandate.",
+            message=f"Shop {shop} is not allowed by the active mandate.",
         )
 
-    if int(total) >= int(confirm_under):
+    if confirm_under is not None and int(total) >= int(confirm_under):
         return Denied(
             code="over_ceiling",
             message=(
@@ -85,7 +89,7 @@ def authorize(
 
     card_amount = size_card_amount(total)
 
-    if int(card_amount) > int(confirm_under):
+    if confirm_under is not None and int(card_amount) > int(confirm_under):
         return Denied(
             code="card_over_ceiling",
             message=(

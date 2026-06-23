@@ -318,7 +318,7 @@ class Shop:
             decision = authorize(
                 record.terms,
                 record.state,
-                merchant=merchant,
+                shop=merchant.shop,
                 total=total,
                 confirm_under=confirm_under,
                 balance=balance,

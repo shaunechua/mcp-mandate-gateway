@@ -15,7 +15,15 @@ from dotenv import load_dotenv
 from eth_account import Account
 
 from mandate_gateway.audit import AuditBroken, AuditLog, AuditValid
-from mandate_gateway.domain import format_sgd, resolve_gateway_mode, resolve_state_dir, sgd_to_cents
+from mandate_gateway.domain import (
+    ANY_SHOP,
+    ShopHost,
+    format_sgd,
+    parse_shop_host,
+    resolve_gateway_mode,
+    resolve_state_dir,
+    sgd_to_cents,
+)
 from mandate_gateway.fuji import FujiClient, FujiError, MockChain
 from mandate_gateway.mandate import (
     ActiveMandateExistsError,
@@ -80,11 +88,22 @@ def _sweep_revoked_wallets(
     return failures
 
 
+def _parse_shops_arg(raw: str) -> frozenset[ShopHost]:
+    stripped = raw.strip()
+    if stripped.lower() == "any":
+        return frozenset({ANY_SHOP})
+    parts = [part.strip() for part in stripped.split(",")]
+    if not parts or any(not part for part in parts):
+        raise ValueError("--shops must be a comma-separated list of shop hostnames or 'any'")
+    return frozenset(parse_shop_host(part) for part in parts)
+
+
 def _cmd_mandate_create(args: argparse.Namespace) -> int:
     treasury_key = _require_treasury_key()
     state_dir = resolve_state_dir()
     budget = sgd_to_cents(args.budget)
     per_purchase = sgd_to_cents(args.per_purchase)
+    shops = _parse_shops_arg(args.shops)
     if args.ttl_hours <= 0:
         raise ValueError("--ttl-hours must be positive")
     now = int(time.time())
@@ -96,6 +115,7 @@ def _cmd_mandate_create(args: argparse.Namespace) -> int:
         budget=budget,
         per_purchase_cap=per_purchase,
         expires_at=expires_at,
+        merchants=shops,
         replace_existing=bool(args.replace),
         now=now,
     )
@@ -111,7 +131,7 @@ def _cmd_mandate_create(args: argparse.Namespace) -> int:
         "mandate_created",
         treasury=record.terms.treasury,
         agent_wallet=record.terms.agent_wallet,
-        merchants=sorted(m.value for m in record.terms.merchants),
+        merchants=sorted(record.terms.merchants),
         budget_cents=int(record.terms.budget),
         per_purchase_cap_cents=int(record.terms.per_purchase_cap),
         expires_at=record.terms.expires_at,
@@ -119,6 +139,7 @@ def _cmd_mandate_create(args: argparse.Namespace) -> int:
 
     print(f"Mandate created for agent wallet: {record.terms.agent_wallet}")
     print(f"Treasury anchor: {record.terms.treasury}")
+    print(f"Allowed shops: {', '.join(sorted(record.terms.merchants))}")
     print(f"Budget: S${format_sgd(record.terms.budget)} | Per-purchase cap: S${format_sgd(record.terms.per_purchase_cap)}")
     print(f"Expires at (unix): {record.terms.expires_at}")
 
@@ -305,6 +326,11 @@ def build_parser() -> argparse.ArgumentParser:
     create_parser.add_argument("--budget", required=True, help="Total budget in SGD (for example 20).")
     create_parser.add_argument("--per-purchase", required=True, help="Per-purchase cap in SGD (5..30).")
     create_parser.add_argument("--ttl-hours", type=float, required=True, help="Mandate lifetime in hours.")
+    create_parser.add_argument(
+        "--shops",
+        default="lazada.sg",
+        help="Comma-separated allowed shop hostnames (default: lazada.sg), or 'any' for any shop.",
+    )
     create_parser.add_argument(
         "--replace",
         action="store_true",
