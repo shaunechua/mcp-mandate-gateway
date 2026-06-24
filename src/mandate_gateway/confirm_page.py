@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import html
 
+from mandate_gateway.brand import BRAND_CSS, LOGO_SVG
 from mandate_gateway.domain import Cents, MIN_CARD_CENTS, ShopHost, format_sgd
 
 
@@ -33,149 +34,169 @@ def render_confirm_page(
 <html lang="en">
 <head>
 <meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Confirm card for {safe_shop}</title>
-<style>
-  body {{
-    font-family: system-ui, -apple-system, sans-serif;
-    background: #0f172a;
-    color: #f8fafc;
-    margin: 0;
-    padding: 2rem;
-    line-height: 1.5;
+<style>{BRAND_CSS}
+  main {{
+    flex: 1; padding: 1.25rem 0;
+    display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: clamp(2rem, 6vw, 5.5rem); align-items: center;
   }}
-  .panel {{
-    max-width: 520px;
-    margin: 0 auto;
-    background: #1e293b;
-    border: 1px solid #334155;
-    border-radius: 12px;
-    padding: 1.75rem;
+  h1 {{
+    margin: 0; font-size: clamp(2.1rem, 4.2vw, 3.4rem); line-height: 1.12; letter-spacing: -.02em;
+    font-family: "Red Hat Display", "Hanken Grotesk", "Segoe UI Variable Display", "Segoe UI", sans-serif;
   }}
-  .shop-badge {{
-    display: inline-block;
-    background: #0ea5e9;
-    color: #082f49;
-    font-weight: 700;
-    font-size: 1.35rem;
-    padding: 0.35rem 0.75rem;
-    border-radius: 8px;
-    margin: 0.25rem 0 1rem;
-    word-break: break-all;
+  h1 span {{ display: block; color: var(--green); overflow-wrap: anywhere; }}
+  .rule {{ width: 4.5rem; height: 3px; margin: 1.5rem 0 1.25rem; background: var(--gold); }}
+  .lead {{ margin: 0; max-width: 27rem; color: var(--mint); }}
+
+  .cards {{ position: relative; width: min(100%, 21rem); aspect-ratio: 1.62; margin: 4.25rem 0 0; }}
+  .cards div {{ position: absolute; inset: 0; border-radius: 16px; background: var(--green); }}
+  .cards .back {{ opacity: .13; transform: translate(4.2rem, -2.7rem); }}
+  .cards .mid {{ opacity: .3; transform: translate(2.1rem, -1.35rem); }}
+  .cards .front {{
+    display: flex; flex-direction: column; justify-content: space-between;
+    padding: 1.25rem 1.4rem; color: var(--ink); box-shadow: 0 18px 40px rgba(0, 0, 0, .28);
   }}
-  h1 {{ margin: 0 0 0.25rem; font-size: 1.1rem; color: #94a3b8; font-weight: 600; }}
-  .stats {{
-    display: grid;
-    grid-template-columns: repeat(3, 1fr);
-    gap: 0.75rem;
-    margin: 1rem 0 1.25rem;
+  .card-amount {{ font-size: 2.35rem; font-weight: 800; line-height: 1; letter-spacing: -.02em; }}
+  .card-foot {{ display: flex; justify-content: space-between; gap: 1rem; font-size: .8rem; font-weight: 700; }}
+  .card-foot span:first-child {{ flex: none; }}
+  .card-foot span:last-child {{ overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }}
+
+  .cards .front.bad {{ background: var(--muted); }}
+
+  .panel {{ padding: 1.6rem 2rem; border-radius: 20px; background: var(--ink); }}
+  .step {{ display: grid; grid-template-columns: 2.5rem 1fr; }}
+  .step + .step {{ margin-top: 1.25rem; padding-top: 1.25rem; border-top: 1px solid var(--line); }}
+  .num {{ color: var(--green); font-size: 1.1rem; font-weight: 700; }}
+  .step strong, .step label {{ display: block; font-size: 1.1rem; font-weight: 700; }}
+  .step p {{ margin: .2rem 0 .9rem; color: var(--mint); font-size: .92rem; }}
+
+  .pill {{
+    display: inline-block; padding: .7rem 1.35rem; border: 1px solid transparent; border-radius: 9999px;
+    font: inherit; font-weight: 700; text-decoration: none; cursor: pointer;
   }}
-  .stat {{
-    background: #0f172a;
-    border: 1px solid #334155;
-    border-radius: 8px;
-    padding: 0.75rem;
+  .outline {{ border-color: var(--green); background: transparent; color: var(--green); }}
+  .outline:hover {{ background: rgba(0, 211, 126, .12); }}
+  .solid {{ flex: 1; background: var(--green); color: var(--ink); }}
+  .solid:hover {{ background: #2bfda8; }}
+  .quiet {{ border-color: var(--line); background: transparent; color: var(--mint); }}
+  .quiet:hover {{ border-color: var(--muted); }}
+  .pill:disabled {{ opacity: .45; cursor: not-allowed; }}
+  .pill:focus-visible {{ outline: 3px solid var(--gold); outline-offset: 3px; }}
+
+  .amount {{
+    display: flex; align-items: center; padding: 0 1.1rem;
+    border: 2px solid var(--line); border-radius: 14px; background: var(--teal);
+    font-size: 1.75rem; font-weight: 700;
   }}
-  .stat-label {{ font-size: 0.75rem; color: #94a3b8; display: block; }}
-  .stat-value {{ font-size: 1.05rem; font-weight: 700; }}
-  .instructions {{
-    background: #0f172a;
-    border-left: 4px solid #f59e0b;
-    padding: 0.75rem 1rem;
-    border-radius: 4px;
-    margin: 1rem 0;
-    font-size: 0.95rem;
+  .amount:focus-within {{ border-color: var(--green); }}
+  .amount span {{ color: var(--muted); }}
+  .amount input {{
+    flex: 1; min-width: 0; padding: .7rem .5rem; border: 0; outline: 0;
+    background: transparent; color: #fff; font: inherit; appearance: textfield;
   }}
-  .note {{ color: #cbd5e1; font-size: 0.875rem; margin: 0.75rem 0 1.25rem; }}
-  .shop-link {{
-    display: inline-block;
-    color: #38bdf8;
-    font-weight: 600;
-    margin-bottom: 1.25rem;
+  .amount input::-webkit-inner-spin-button {{ appearance: none; }}
+  #hint {{ min-height: 1.4em; margin: .6rem 0 0; color: var(--muted); font-size: .86rem; }}
+  #hint.bad {{ color: var(--coral); font-weight: 700; }}
+  .actions {{ display: flex; gap: .75rem; margin-top: 1.1rem; }}
+
+  .limits {{ display: grid; grid-template-columns: repeat(3, 1fr); gap: .75rem; margin: 1.1rem 0 0; }}
+  .limits div {{ padding: .65rem .9rem; border-radius: 12px; background: var(--teal); }}
+  .limits dt {{ color: var(--muted); font-size: .76rem; }}
+  .limits dd {{ margin: 0; font-size: 1.05rem; font-weight: 700; }}
+
+  @media (max-width: 860px) {{
+    main {{ grid-template-columns: minmax(0, 1fr); padding: 2rem 0; }}
+    .cards {{ display: none; }}
   }}
-  label {{ display: block; font-weight: 600; margin-bottom: 0.4rem; }}
-  input[type="number"] {{
-    width: 100%;
-    box-sizing: border-box;
-    padding: 0.65rem 0.75rem;
-    font-size: 1.15rem;
-    border-radius: 8px;
-    border: 1px solid #475569;
-    background: #0f172a;
-    color: #f8fafc;
-    margin-bottom: 1.25rem;
+  @media (max-width: 480px) {{
+    .panel {{ padding: 1.35rem; }}
+    .actions {{ flex-direction: column-reverse; }}
   }}
-  .actions {{ display: flex; gap: 0.75rem; }}
-  button {{
-    flex: 1;
-    padding: 0.75rem 1rem;
-    font-size: 1rem;
-    font-weight: 700;
-    border-radius: 8px;
-    border: none;
-    cursor: pointer;
-  }}
-  #approve {{ background: #22c55e; color: #052e16; }}
-  #decline {{ background: #475569; color: #f8fafc; }}
 </style>
 </head>
 <body>
-<main class="panel">
-  <h1>Confirm One-Time Card Request</h1>
-  <div class="shop-badge">{safe_shop}</div>
-
-  <div class="stats">
-    <div class="stat">
-      <span class="stat-label">Agent requested</span>
-      <span class="stat-value">S${safe_requested}</span>
+<header>
+  <span class="logo">{LOGO_SVG}</span>
+  <span class="kicker">Your approval needed</span>
+</header>
+<main>
+  <section>
+    <h1>One-time card for <span>{safe_shop}</span></h1>
+    <div class="rule"></div>
+    <p class="lead">Your agent asked for this card. Approve the real total to issue.</p>
+    <div class="cards" aria-hidden="true">
+      <div class="back"></div>
+      <div class="mid"></div>
+      <div class="front" id="card">
+        <span class="chip"></span>
+        <span class="card-amount" id="card-amount"></span>
+        <span class="card-foot"><span>One-time card</span><span>{safe_shop}</span></span>
+      </div>
     </div>
-    <div class="stat">
-      <span class="stat-label">Per-purchase cap</span>
-      <span class="stat-value">S${safe_cap}</span>
+  </section>
+
+  <form id="confirm-form" class="panel">
+    <div class="step">
+      <span class="num">01</span>
+      <div>
+        <strong>Find the final total</strong>
+        <p>Go to the shop's checkout and read the total, including shipping.</p>
+        <a class="pill outline" href="{safe_url}" target="_blank" rel="noopener">Open {safe_shop} in a new tab</a>
+      </div>
     </div>
-    <div class="stat">
-      <span class="stat-label">Wallet balance</span>
-      <span class="stat-value">S${safe_balance}</span>
+    <div class="step">
+      <span class="num">02</span>
+      <div>
+        <label for="amount">Enter that total</label>
+        <p>We filled in your agent's estimate. Replace it with the real total.</p>
+        <div class="amount">
+          <span>S$</span>
+          <input id="amount" name="amount" type="number" inputmode="decimal" step="0.01" min="0.01"
+            max="{safe_max}" value="{safe_requested}" aria-describedby="hint" required autofocus>
+        </div>
+        <p id="hint" aria-live="polite">Cards are whole dollars, S${safe_min_card} or more.</p>
+      </div>
     </div>
-  </div>
-
-  <p class="instructions">
-    Open <strong>{safe_shop}</strong>'s checkout, read the final total including shipping,
-    and enter that exact SGD amount below before approving.
-  </p>
-
-  <a id="shop-link" class="shop-link" href="{safe_url}" target="_blank" rel="noopener">
-    Open {safe_shop} in a new tab
-  </a>
-
-  <p class="note">
-    The issued card is rounded up to whole SGD with a S${safe_min_card} minimum.
-  </p>
-
-  <form id="confirm-form">
-    <label for="amount">Final checkout total (SGD)</label>
-    <input
-      id="amount"
-      name="amount"
-      type="number"
-      step="0.01"
-      min="0.01"
-      max="{safe_max}"
-      value="{safe_requested}"
-      required
-      autofocus
-    >
     <div class="actions">
-      <button id="approve" type="submit">Approve</button>
-      <button id="decline" type="button">Decline</button>
+      <button id="decline" class="pill quiet" type="button">Decline</button>
+      <button id="approve" class="pill solid" type="submit">Approve</button>
     </div>
+    <dl class="limits">
+      <div><dt>Agent's estimate</dt><dd>S${safe_requested}</dd></div>
+      <div><dt>Limit per purchase</dt><dd>S${safe_cap}</dd></div>
+      <div><dt>Wallet balance</dt><dd>S${safe_balance}</dd></div>
+    </dl>
   </form>
 </main>
 <script>
+const MIN_CARD = {int(MIN_CARD_CENTS)};
+const MAX_CARD = {int(max_cents)};
 const form = document.getElementById("confirm-form");
 const amountInput = document.getElementById("amount");
+const card = document.getElementById("card");
+const cardAmount = document.getElementById("card-amount");
+const hint = document.getElementById("hint");
 const approveBtn = document.getElementById("approve");
 const declineBtn = document.getElementById("decline");
+const defaultHint = hint.textContent;
 let answered = false;
+
+const sgd = (cents) => "S$" + (cents / 100).toFixed(2);
+
+function preview() {{
+  const cents = Math.round(Number(amountInput.value) * 100);
+  const size = Math.max(MIN_CARD, Math.ceil(cents / 100) * 100);
+  const tooMuch = cents > 0 && size > MAX_CARD;
+  cardAmount.textContent = cents > 0 ? sgd(size) : "S$\u2013";
+  approveBtn.textContent = cents > 0 && !tooMuch ? "Approve " + sgd(size) + " card" : "Approve";
+  approveBtn.disabled = !(cents > 0) || tooMuch;
+  hint.textContent = tooMuch
+    ? "This needs a " + sgd(size) + " card, but you can spend at most " + sgd(MAX_CARD) + "."
+    : defaultHint;
+  hint.classList.toggle("bad", tooMuch);
+  card.classList.toggle("bad", tooMuch);
+}}
 
 function submitAnswer(value) {{
   if (answered) return;
@@ -189,10 +210,9 @@ form.addEventListener("submit", (event) => {{
   event.preventDefault();
   submitAnswer(amountInput.value);
 }});
-
-declineBtn.addEventListener("click", () => {{
-  submitAnswer(null);
-}});
+amountInput.addEventListener("input", preview);
+declineBtn.addEventListener("click", () => submitAnswer(null));
+preview();
 </script>
 </body>
 </html>

@@ -15,6 +15,7 @@ from typing import Any, Protocol
 
 import httpx
 
+from mandate_gateway.brand import BRAND_CSS, LOGO_SVG
 from mandate_gateway.domain import (
     Cents,
     GatewayMode,
@@ -359,6 +360,48 @@ class StraitsXCardIssuer:
         )
 
 
+def _render_mock_card(card_amount: Cents, cardholder_name: str) -> str:
+    return f"""<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Demo mock card</title>
+<style>{BRAND_CSS}
+  main {{ flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 1.75rem; padding: 2rem 0; }}
+  .card {{
+    width: min(100%, 27rem); aspect-ratio: 1.62; padding: 1.6rem 1.75rem; border-radius: 20px;
+    display: flex; flex-direction: column; justify-content: space-between;
+    background: var(--green); color: var(--ink); box-shadow: 0 18px 40px rgba(0, 0, 0, .28);
+  }}
+  .row {{ display: flex; justify-content: space-between; align-items: center; gap: 1rem; font-weight: 700; }}
+  .amount {{ font-size: 1.6rem; font-weight: 800; }}
+  .number {{ font-size: clamp(1.15rem, 5.4vw, 1.65rem); font-weight: 700; letter-spacing: .06em; white-space: nowrap; }}
+  small {{ display: block; font-size: .72rem; font-weight: 400; }}
+  p {{ margin: 0; color: var(--mint); text-align: center; }}
+</style>
+</head>
+<body>
+<header>
+  <span class="logo">{LOGO_SVG}</span>
+  <span class="kicker">DEMO MOCK CARD</span>
+</header>
+<main>
+  <div class="card">
+    <div class="row"><span class="chip"></span><span class="amount">S${html.escape(format_sgd(card_amount))}</span></div>
+    <div class="number">4000 0000 0000 0000</div>
+    <div class="row">
+      <span><small>Cardholder</small>{html.escape(cardholder_name)}</span>
+      <span><small>Expiry</small>12/30</span>
+      <span><small>CVV</small>000</span>
+    </div>
+  </div>
+  <p>This is a fake card for demos. It can't pay a real shop, so don't place the order.</p>
+</main>
+</body>
+</html>
+"""
+
+
 class MockCardIssuer:
     """Offline mock card issuer for UI rehearsal and tests. Moves no funds."""
 
@@ -381,28 +424,10 @@ class MockCardIssuer:
 
         opaque_id = f"mock_card_{secrets.token_hex(8)}"
         settlement_tx = "0x" + "0" * 64
-        safe_name = html.escape(validated_name)
-        safe_amount = html.escape(format_sgd(card_amount))
-        card_html = (
-            "<!doctype html><html><head><meta charset='utf-8'>"
-            "<title>Demo Mock Card</title>"
-            "<style>body{font-family:system-ui,sans-serif;padding:2rem;background:#111;color:#fff;}"
-            ".banner{background:#b91c1c;padding:0.75rem 1rem;font-weight:700;border-radius:6px;}"
-            ".card{margin-top:1.5rem;padding:1.5rem;border:2px dashed #f59e0b;border-radius:12px;"
-            "max-width:420px;background:#1f2937;}</style></head><body>"
-            "<div class='banner'>DEMO MOCK CARD</div>"
-            "<div class='card'>"
-            "<h2>Mock One-Time Card</h2>"
-            f"<p><strong>Amount:</strong> S${safe_amount}</p>"
-            f"<p><strong>Cardholder:</strong> {safe_name}</p>"
-            "<p><strong>PAN:</strong> 4000 0000 0000 0000 (placeholder)</p>"
-            "<p><strong>Expiry / CVV:</strong> 12/30 / 000</p>"
-            "</div></body></html>"
-        )
         return IssuedCard(
             card_opaque_id=opaque_id,
             settlement_tx=settlement_tx,
-            card_html=card_html,
+            card_html=_render_mock_card(card_amount, validated_name),
         )
 
 
