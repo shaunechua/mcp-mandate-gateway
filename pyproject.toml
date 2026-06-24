@@ -39,3 +39,7 @@ filterwarnings = [
 [tool.mypy]
 python_version = "3.12"
 files = ["src"]
+
+[[tool.uv.index]]
+url = "https://pypi.org/simple"
+default = true
