@@ -212,3 +212,5 @@ uv run python scripts/live_mcp_check.py
 - `request_card` does not see the cart. The shopper is the only check on which items are bought.
 - The Lazada cart and total selectors that `checkout` uses remain unverified until an operator logs in and rehearses it.
 - The card issuer enforces only the card amount.
+
+(Submission for StraitsX Hackathon)
