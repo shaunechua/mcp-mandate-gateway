@@ -31,6 +31,10 @@ packages = ["src/mandate_gateway"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+filterwarnings = [
+    "ignore:websockets.legacy is deprecated:DeprecationWarning",
+]
+
 
 [tool.mypy]
 python_version = "3.12"
