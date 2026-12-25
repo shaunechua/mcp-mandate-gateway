@@ -1,20 +1,24 @@
 from __future__ import annotations
 
+import json
 from pathlib import Path
+from typing import ClassVar
 
+import pytest
 from eth_account import Account
 from eth_account.signers.local import LocalAccount
-import pytest
+from web3 import HTTPProvider
 
 from mandate_gateway import cli
 from mandate_gateway.domain import ANY_SHOP, Cents, ShopHost
+from mandate_gateway.fuji import FujiClient
 from mandate_gateway.mandate import list_mandates
 
 
 class _FakeFuji:
     """XSGD ledger keyed by address, mirroring transfer and sweep semantics."""
 
-    balances: dict[str, int] = {}
+    balances: ClassVar[dict[str, int]] = {}
 
     def transfer_xsgd(self, treasury_private_key: str, to_address: str, amount: Cents) -> str:
         treasury = Account.from_key(treasury_private_key).address
@@ -96,3 +100,42 @@ def test_mandate_create_shops_flag_and_printed_output(
 
     assert cli.main([*base, "--replace", "--shops", "any,lazada.sg"]) == 1
     assert capsys.readouterr().err
+
+
+@pytest.fixture
+def rpc_down(treasury: LocalAccount, monkeypatch: pytest.MonkeyPatch) -> None:
+    def refuse(*_args: object) -> None:
+        raise ConnectionError("connection refused")
+
+    monkeypatch.setattr(HTTPProvider, "make_request", refuse)
+    monkeypatch.setattr(cli, "FujiClient", FujiClient)
+
+
+CREATE = ["mandate", "create", "--budget", "10", "--per-purchase", "10", "--ttl-hours", "4"]
+
+
+@pytest.mark.usefixtures("rpc_down")
+def test_mandate_create_warns_when_the_rpc_is_down(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert cli.main(CREATE) == 0
+
+    assert "funding agent wallet" in capsys.readouterr().err
+    assert len(list_mandates(tmp_path)) == 1
+
+
+@pytest.mark.usefixtures("rpc_down")
+def test_status_still_reports_when_the_rpc_is_down_and_the_audit_log_is_corrupt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("MANDATE_GATEWAY_MODE", "mock")
+    assert cli.main(CREATE) == 0
+    (tmp_path / "audit.jsonl").write_text("{not json\n", encoding="utf-8")
+    capsys.readouterr()
+
+    assert cli.main(["status"]) == 0
+
+    status = json.loads(capsys.readouterr().out)
+    assert "connection refused" in status["treasury_balance_error"]
+    assert status["active_mandate"]["remaining_xsgd_sgd"].startswith("error:")
+    assert status["audit"]["valid"] is False

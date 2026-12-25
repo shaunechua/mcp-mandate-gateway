@@ -5,10 +5,10 @@ from __future__ import annotations
 import asyncio
 from typing import Any
 
-from eth_account import Account
-from eth_account.messages import encode_typed_data
 import httpx
 import pytest
+from eth_account import Account
+from eth_account.messages import encode_typed_data
 
 from mandate_gateway.domain import Cents
 from mandate_gateway.fuji import (

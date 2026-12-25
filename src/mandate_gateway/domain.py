@@ -2,16 +2,16 @@
 
 from __future__ import annotations
 
+import math
+import os
+import re
+import unicodedata
 from collections.abc import Mapping
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from enum import StrEnum
-import math
-import os
 from pathlib import Path
-import re
 from typing import Literal, NewType
-import unicodedata
 from urllib.parse import urlsplit
 
 Cents = NewType("Cents", int)

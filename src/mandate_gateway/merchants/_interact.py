@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Sequence
 import math
 import random
+from collections.abc import Sequence
 
+from playwright.async_api import Error as PlaywrightError
 from playwright.async_api import Locator, Page
 
 # Multiplier for every pause and typing delay. Tests set it to 0.
@@ -43,7 +44,7 @@ async def any_visible(page: Page, selectors: Sequence[str]) -> bool:
         try:
             if await locator.is_visible():
                 return True
-        except Exception:
+        except PlaywrightError:
             continue
     return False
 
@@ -58,7 +59,7 @@ async def click_first_visible(page: Page, selectors: Sequence[str], *, timeout_m
                     await scroll_to(page, locator)
                     await locator.click()
                     return True
-            except Exception:
+            except PlaywrightError:
                 continue
         await asyncio.sleep(0.25)
     return False

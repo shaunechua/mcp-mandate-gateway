@@ -3,21 +3,21 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable, Sequence
 import json
-from pathlib import Path
 import time
+from collections.abc import Awaitable, Callable, Sequence
+from pathlib import Path
 from typing import Any
 
-from eth_account import Account
 import pytest
+from eth_account import Account
 
 from mandate_gateway.audit import AuditLog, AuditValid
 from mandate_gateway.confirm_page import render_confirm_page
 from mandate_gateway.domain import (
     ANY_SHOP,
-    AddResult,
     Added,
+    AddResult,
     Cents,
     CheckoutOpened,
     CheckoutResult,

@@ -3,24 +3,24 @@
 from __future__ import annotations
 
 import base64
-from collections.abc import Callable
-from dataclasses import dataclass, field
 import html
 import json
 import os
 import re
 import secrets
 import time
+from collections.abc import Callable
+from dataclasses import dataclass, field
 from typing import Any, Protocol
 
 import httpx
 
 from mandate_gateway.brand import BRAND_CSS, LOGO_SVG
 from mandate_gateway.domain import (
-    Cents,
-    GatewayMode,
     MAX_CARD_CENTS,
     MIN_CARD_CENTS,
+    Cents,
+    GatewayMode,
     cents_to_xsgd_units,
     format_sgd,
 )
@@ -227,13 +227,13 @@ _JSON_HEADERS = {"Accept": "application/json", "Content-Type": "application/json
 
 
 async def _fetch_challenge(
-    client: httpx.AsyncClient, issue_url: str, body: dict[str, Any], timeout: float
+    client: httpx.AsyncClient, issue_url: str, body: dict[str, Any], timeout_s: float
 ) -> dict[str, Any]:
     try:
         response = await client.post(issue_url, json=body, headers=_JSON_HEADERS)
     except httpx.HTTPError as exc:
         raise CardIssueFailed(
-            f"Cannot reach StraitsX card API ({issue_url}): {describe_http_error(exc, timeout)}"
+            f"Cannot reach StraitsX card API ({issue_url}): {describe_http_error(exc, timeout_s)}"
         ) from exc
     if response.status_code != 402:
         raise CardIssueFailed(f"Expected HTTP 402 from {issue_url}, received {response.status_code}")
@@ -248,13 +248,13 @@ async def probe_card_api(
     issue_url: str = STRAITSX_SANDBOX_ISSUE_URL,
     amount_sgd: int = 5,
     cardholder_name: str = DEFAULT_CARDHOLDER_NAME,
-    timeout: float = 15.0,
+    timeout_s: float = 15.0,
     transport: httpx.AsyncBaseTransport | None = None,
 ) -> dict[str, Any]:
     validate_cardholder_name(cardholder_name)
     body = {"amount_sgd": amount_sgd, "cardholder_name": cardholder_name}
-    async with httpx.AsyncClient(timeout=timeout, transport=transport) as client:
-        return await _fetch_challenge(client, issue_url, body, timeout)
+    async with httpx.AsyncClient(timeout=timeout_s, transport=transport) as client:
+        return await _fetch_challenge(client, issue_url, body, timeout_s)
 
 
 class StraitsXCardIssuer:

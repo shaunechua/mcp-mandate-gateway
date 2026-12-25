@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-import json
 from typing import Any
 
 import pytest
+from playwright.async_api import Error as PlaywrightError
 
 from mandate_gateway.domain import (
     Added,
@@ -681,3 +682,75 @@ def test_open_checkout_reports_empty_cart_when_lazada_cart_is_empty() -> None:
     result = asyncio.run(LazadaMerchant().open_checkout(page, [(NUTS, 1)]))
     assert isinstance(result, CheckoutBlocked)
     assert result.reason == "empty_cart"
+
+
+class _FlakyQuantityPage(_FakeAddToCartPage):
+    """Product page whose quantity control stops responding after it has been used."""
+
+    def __init__(self, broken_selector: str) -> None:
+        super().__init__(show_success_after_click=True)
+        self._broken_selector = broken_selector
+        self.control_clicks = 0
+        self.fallback_clicks = 0
+
+    def _click_control(self) -> None:
+        self.control_clicks += 1
+        if self.control_clicks == 2:
+            raise PlaywrightError("element detached")
+
+    def _click_fallback(self) -> None:
+        self.fallback_clicks += 1
+
+    def locator(self, selector: str) -> Any:
+        if selector == self._broken_selector:
+            return _FlakyControl(visible=True, on_click=self._click_control)
+        if selector == 'button[aria-label*="Increase"]':
+            return _FakeLocator(visible=True, on_click=self._click_fallback)
+        return super().locator(selector)
+
+
+class _FlakyControl(_FakeLocator):
+    async def is_editable(self) -> bool:
+        return True
+
+    async def press(self, key: str) -> None:
+        if key == "Enter":
+            raise PlaywrightError("element detached")
+
+
+@pytest.mark.parametrize(
+    "broken_selector", [".next-number-picker input", ".next-number-picker-handler-up"]
+)
+def test_add_to_cart_stops_when_a_used_quantity_control_fails(broken_selector: str) -> None:
+    page = _FlakyQuantityPage(broken_selector)
+
+    with pytest.raises(PlaywrightError):
+        asyncio.run(LazadaMerchant(confirm_timeout_s=0.05).add_to_cart(page, PEANUTS, qty=3))
+
+    assert page.fallback_clicks == 0
+    assert page.clicked is False
+
+
+class _UnreadableText(_FakeText):
+    def nth(self, idx: int) -> _UnreadableText:
+        return self
+
+    async def inner_text(self, **_kwargs: Any) -> str:
+        raise PlaywrightError("element detached")
+
+
+class _PartlyUnreadableTotalPage(_FakeCartPage):
+    def locator(self, selector: str) -> Any:
+        if selector == ".order-summary .total-amount" and self._total is not None:
+            return _UnreadableText(["S$9.90"])
+        return super().locator(selector)
+
+
+def test_open_checkout_blocks_when_a_visible_total_cannot_be_read() -> None:
+    href = "https://www.lazada.sg//products/i13819554517-s124824914897.html"
+    page = _PartlyUnreadableTotalPage("Cart (1)", [_FakeCartRow(href, 690, checked=True)])
+
+    result = asyncio.run(LazadaMerchant().open_checkout(page, [(NUTS, 1)]))
+
+    assert isinstance(result, CheckoutBlocked)
+    assert result.reason == "unreadable_total"

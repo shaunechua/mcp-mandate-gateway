@@ -176,7 +176,7 @@ def _cmd_mandate_show(_args: argparse.Namespace) -> int:
     for idx, rec in enumerate(records):
         try:
             balance_text = f"S${format_sgd(fuji.xsgd_balance(rec.terms.agent_wallet))}"
-        except Exception as exc:
+        except FujiError as exc:
             balance_text = f"unavailable ({exc})"
         summary = {
             "index": idx,
@@ -245,13 +245,13 @@ def _cmd_status(_args: argparse.Namespace) -> int:
         try:
             output["treasury_xsgd_sgd"] = format_sgd(fuji.xsgd_balance(treasury))
             output["treasury_avax"] = f"{fuji.avax_balance_wei(treasury) / 10**18:.6f}"
-        except Exception as exc:
+        except FujiError as exc:
             output["treasury_balance_error"] = str(exc)
 
     if active is not None:
         try:
             agent_xsgd = format_sgd(agent_chain.xsgd_balance(active.terms.agent_wallet))
-        except Exception as exc:
+        except FujiError as exc:
             agent_xsgd = f"error: {exc}"
         output["active_mandate"] = {**active.terms.summary(), "remaining_xsgd_sgd": agent_xsgd}
 
@@ -284,7 +284,7 @@ def _cmd_probe(_args: argparse.Namespace) -> int:
                 "xsgd_sgd": format_sgd(fuji.xsgd_balance(treasury)),
                 "avax": f"{fuji.avax_balance_wei(treasury) / 10**18:.6f}",
             }
-        except Exception as exc:
+        except FujiError as exc:
             result["fuji"]["treasury_error"] = str(exc)
 
     if active is not None:
@@ -293,7 +293,7 @@ def _cmd_probe(_args: argparse.Namespace) -> int:
                 "address": active.terms.agent_wallet,
                 "xsgd_sgd": format_sgd(fuji.xsgd_balance(active.terms.agent_wallet)),
             }
-        except Exception as exc:
+        except FujiError as exc:
             result["fuji"]["active_agent_error"] = str(exc)
 
     try:

@@ -5,7 +5,7 @@ from __future__ import annotations
 import html
 
 from mandate_gateway.brand import BRAND_CSS, LOGO_SVG
-from mandate_gateway.domain import Cents, MIN_CARD_CENTS, ShopHost, format_sgd
+from mandate_gateway.domain import MIN_CARD_CENTS, Cents, ShopHost, format_sgd
 
 
 def _shop_checkout_url(shop: ShopHost) -> str:

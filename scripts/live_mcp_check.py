@@ -5,14 +5,16 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-from pathlib import Path
 import shutil
 import sys
 import tempfile
+from pathlib import Path
 
 from eth_account import Account
 from mcp import ClientSession
 from mcp.client.stdio import StdioServerParameters, stdio_client
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
 def _extract_json_payload(result: object) -> dict:
@@ -53,7 +55,7 @@ async def main() -> int:
             command=cli_bin,
             args=["serve"],
             env=env,
-            cwd=str(Path(__file__).resolve().parents[1]),
+            cwd=str(REPO_ROOT),
         )
 
         async with stdio_client(server_params) as (read_stream, write_stream):

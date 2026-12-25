@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import logging
+import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-import time
 from typing import Any
 
 from mandate_gateway.audit import AuditLog
@@ -27,7 +28,7 @@ from mandate_gateway.domain import (
     is_same_or_subdomain,
     sgd_to_cents,
 )
-from mandate_gateway.fuji import ChainClient
+from mandate_gateway.fuji import ChainClient, FujiError
 from mandate_gateway.mandate import (
     MandateRecord,
     MandateVerificationError,
@@ -37,16 +38,18 @@ from mandate_gateway.mandate import (
 from mandate_gateway.merchants import MERCHANTS, Merchant
 from mandate_gateway.policy import Approved, Denied, authorize
 from mandate_gateway.straitsx import (
-    CardIssueFailed,
-    CardIssueUnknown,
-    CardIssuer,
     DEFAULT_CARDHOLDER_NAME,
+    CardIssueFailed,
+    CardIssuer,
+    CardIssueUnknown,
     IssuedCard,
     validate_cardholder_name,
 )
 
 CONFIRM_TIMEOUT_S = 600.0
 DEFAULT_CONFIRM_POLL_S = 25.0
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -763,7 +766,8 @@ class Shop:
 
         try:
             balance_sgd: str | None = format_sgd(self._chain.xsgd_balance(record.terms.agent_wallet))
-        except Exception:
+        except FujiError as exc:
+            logger.warning("Balance unavailable for status: %s", exc)
             balance_sgd = None
 
         return {

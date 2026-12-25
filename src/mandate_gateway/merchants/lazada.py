@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Mapping, Sequence
-from decimal import Decimal, InvalidOperation
 import json
 import math
 import re
+from collections.abc import Mapping, Sequence
+from decimal import Decimal, InvalidOperation
 from typing import Any
 from urllib.parse import parse_qsl, urlsplit
 
@@ -16,15 +16,15 @@ from playwright.async_api import Page, Response
 from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 
 from mandate_gateway.domain import (
-    AddResult,
+    MAX_SHORT_MERCHANT_TEXT_LENGTH,
     Added,
+    AddResult,
     Cents,
     CheckoutBlocked,
     CheckoutOpened,
     CheckoutResult,
     HumanActionRequired,
     MerchantId,
-    MAX_SHORT_MERCHANT_TEXT_LENGTH,
     Product,
     ProductDetails,
     ProductRef,
@@ -457,7 +457,7 @@ async def _read_pdp_quantity_limit(
 ) -> tuple[int | None, int | None]:
     try:
         raw = await page.evaluate(_PDP_QUANTITY_LIMIT_JS, sku_id)
-    except Exception:
+    except PlaywrightError:
         return (None, None)
     return parse_quantity_limit(raw)
 
@@ -529,28 +529,30 @@ async def _read_cart_item(page: Page, ref: ProductRef) -> tuple[int | None, int 
 
 
 async def _set_pdp_quantity(page: Page, qty: int) -> None:
+    # Only the probes may fall through to the next control. Once a control has been used the
+    # quantity may have changed, and trying another one could add too many items.
     for selector in _QTY_INPUT_SELECTORS:
         locator = page.locator(selector).first
         try:
-            if await locator.is_visible():
-                is_editable = await locator.is_editable()
-                if is_editable:
-                    await type_like_user(locator, str(qty))
-                    await locator.press("Enter")
-                    return
-        except Exception:
+            usable = await locator.is_visible() and await locator.is_editable()
+        except PlaywrightError:
             continue
+        if usable:
+            await type_like_user(locator, str(qty))
+            await locator.press("Enter")
+            return
 
     for selector in _QTY_PLUS_SELECTORS:
         locator = page.locator(selector).first
         try:
-            if await locator.is_visible():
-                for _ in range(qty - 1):
-                    await locator.click()
-                    await think(0.2, 0.6)
-                return
-        except Exception:
+            usable = await locator.is_visible()
+        except PlaywrightError:
             continue
+        if usable:
+            for _ in range(qty - 1):
+                await locator.click()
+                await think(0.2, 0.6)
+            return
 
     raise RuntimeError(f"Could not find Lazada quantity control to set qty={qty}")
 
@@ -827,6 +829,7 @@ class LazadaMerchant:
                         text = (await item.inner_text()).strip()
                         if text:
                             candidate_texts.append(text)
-                except Exception:
-                    continue
+                except PlaywrightError:
+                    # The unread text could be a second, conflicting total.
+                    return None
         return parse_checkout_total_candidates(candidate_texts)

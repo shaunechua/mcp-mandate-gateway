@@ -2,16 +2,18 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 import os
-from pathlib import Path
 import secrets
 import time
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Protocol
 
 from eth_account import Account
 from eth_account.messages import encode_typed_data
 from web3 import Web3
+from web3.exceptions import Web3Exception
 from web3.types import TxParams, Wei
 
 from mandate_gateway.audit import AuditLog
@@ -120,12 +122,15 @@ class MockChain:
             return Cents(0)
         record = read_mandate_file(path)
         target = normalized.lower()
-        spent = sum(
-            int(entry.data.get("card_amount_cents", 0))
-            for entry in self._audit.read_entries()
-            if entry.kind == "card_issued"
-            and str(entry.data.get("agent_wallet", "")).lower() == target
-        )
+        try:
+            spent = sum(
+                int(entry.data.get("card_amount_cents", 0))
+                for entry in self._audit.read_entries()
+                if entry.kind == "card_issued"
+                and str(entry.data.get("agent_wallet", "")).lower() == target
+            )
+        except (KeyError, TypeError, ValueError) as exc:
+            raise FujiError(f"Cannot compute mock balance from the audit log: {exc}") from exc
         return Cents(max(0, int(record.terms.budget) - spent))
 
     def authorization_used(self, agent: str, nonce: str) -> bool:
@@ -180,9 +185,9 @@ def build_eip3009_typed_data(
         "message": {
             "from": normalize_address(from_address),
             "to": normalize_address(to_address),
-            "value": int(value),
-            "validAfter": int(valid_after),
-            "validBefore": int(valid_before),
+            "value": value,
+            "validAfter": valid_after,
+            "validBefore": valid_before,
             "nonce": nonce_bytes,
         },
     }
@@ -216,9 +221,9 @@ def sign_eip3009_transfer(
     authorization = {
         "from": normalize_address(account.address),
         "to": normalize_address(to_address),
-        "value": str(int(value)),
-        "validAfter": str(int(valid_after)),
-        "validBefore": str(int(valid_before)),
+        "value": str(value),
+        "validAfter": str(valid_after),
+        "validBefore": str(valid_before),
         "nonce": nonce_hex,
     }
     return SignedEip3009(
@@ -228,8 +233,16 @@ def sign_eip3009_transfer(
         r=signed.r.to_bytes(32, "big"),
         s=signed.s.to_bytes(32, "big"),
         nonce=nonce_hex,
-        valid_before=int(valid_before),
+        valid_before=valid_before,
     )
+
+
+def _read_balance(fetch: Callable[[], Any]) -> int:
+    try:
+        return int(fetch())
+    # ValueError covers RPC endpoints that answer with something other than JSON.
+    except (OSError, ValueError, Web3Exception) as exc:
+        raise FujiError(f"Fuji balance read failed: {exc}") from exc
 
 
 class FujiClient:
@@ -245,10 +258,11 @@ class FujiClient:
         self._token = self._web3.eth.contract(address=self._xsgd_address, abi=_XSGD_ABI)
 
     def avax_balance_wei(self, address: str) -> int:
-        return int(self._web3.eth.get_balance(normalize_address(address)))
+        account = normalize_address(address)
+        return _read_balance(lambda: self._web3.eth.get_balance(account))
 
     def xsgd_balance_units(self, address: str) -> int:
-        return int(self._token.functions.balanceOf(normalize_address(address)).call())
+        return _read_balance(self._token.functions.balanceOf(normalize_address(address)).call)
 
     def xsgd_balance(self, address: str) -> Cents:
         return xsgd_units_to_cents(self.xsgd_balance_units(address))

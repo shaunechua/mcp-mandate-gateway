@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 from pathlib import Path
 
@@ -11,6 +12,8 @@ from playwright.async_api import BrowserContext, Page, Playwright, async_playwri
 from mandate_gateway.domain import MerchantId
 
 DEFAULT_BROWSER_CHANNEL = "msedge"
+
+logger = logging.getLogger(__name__)
 
 
 class BrowserSession:
@@ -108,7 +111,8 @@ class BrowserSession:
                 try:
                     await tab.close()
                 except Exception:
-                    pass
+                    # Raising here would discard the amount the human just confirmed.
+                    logger.exception("Could not close the confirmation tab")
 
     async def show_card(self, card_html: str) -> None:
         context = await self._ensure_context()
@@ -130,9 +134,10 @@ class BrowserSession:
             try:
                 await context.close()
             except Exception:
-                pass
+                # Playwright must still be stopped, or its driver process outlives the server.
+                logger.exception("Could not close the browser context")
         if playwright is not None:
             try:
                 await playwright.stop()
             except Exception:
-                pass
+                logger.exception("Could not stop Playwright")

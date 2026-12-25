@@ -1,7 +1,7 @@
 [project]
 name = "straitsx"
 version = "0.1.0"
-description = "MCP commerce gateway for Lazada SG backed by StraitsX disposable wallets and one-time cards"
+description = "MCP commerce gateway backed by StraitsX disposable wallets and one-time cards"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
@@ -40,8 +40,13 @@ filterwarnings = [
 select = ["ASYNC", "B", "BLE", "DTZ", "E", "F", "I", "RUF", "S", "UP"]
 ignore = ["E501"]
 
+[tool.ruff.lint.flake8-bugbear]
+extend-immutable-calls = ["mandate_gateway.domain.Cents"]
+
 [tool.ruff.lint.per-file-ignores]
 "tests/**" = ["S101"]
+# Randomness here only varies pauses and scroll distances.
+"src/mandate_gateway/merchants/_interact.py" = ["S311"]
 
 [tool.pyrefly]
 project-includes = ["src"]

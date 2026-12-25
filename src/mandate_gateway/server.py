@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator, Mapping
-from contextlib import asynccontextmanager
 import logging
 import os
-from pathlib import Path
 import sys
+from collections.abc import AsyncGenerator, Mapping
+from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Any
 
 from mcp.server.mcpserver import MCPServer
@@ -23,7 +23,11 @@ from mandate_gateway.domain import (
 from mandate_gateway.fuji import ChainClient, FujiClient, MockChain
 from mandate_gateway.mandate import normalize_address
 from mandate_gateway.shop import Shop
-from mandate_gateway.straitsx import CardIssuer, build_card_issuer, resolve_cardholder_name
+from mandate_gateway.straitsx import (
+    CardIssuer,
+    build_card_issuer,
+    resolve_cardholder_name,
+)
 
 SERVER_INSTRUCTIONS = (
     "You are interacting with Mandate Gateway to request mandate-checked one-time payment cards "
@@ -99,7 +103,7 @@ def create_server(
     )
 
     @asynccontextmanager
-    async def lifespan(_server: MCPServer[None]) -> AsyncIterator[None]:
+    async def lifespan(_server: MCPServer[None]) -> AsyncGenerator[None]:
         try:
             yield
         finally:

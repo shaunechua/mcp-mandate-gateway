@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
 import json
 import os
-from pathlib import Path
 import secrets
 import time
+from dataclasses import dataclass, replace
+from pathlib import Path
 from typing import Any
 
 from eth_account import Account
@@ -17,9 +17,9 @@ from web3 import Web3
 
 from mandate_gateway.domain import (
     ANY_SHOP,
-    Cents,
     MAX_CARD_CENTS,
     MIN_CARD_CENTS,
+    Cents,
     MerchantId,
     ShopHost,
     format_sgd,
@@ -151,7 +151,7 @@ def build_mandate_typed_data(terms: MandateTerms) -> dict[str, Any]:
             "merchants": terms.serialized_merchants(),
             "perPurchaseCapCents": int(terms.per_purchase_cap),
             "budgetCents": int(terms.budget),
-            "expiresAt": int(terms.expires_at),
+            "expiresAt": terms.expires_at,
             "nonce": terms.nonce,
         },
     }
@@ -213,7 +213,7 @@ def _serialize_record(record: MandateRecord) -> dict[str, Any]:
             "merchants": sorted(record.terms.merchants),
             "per_purchase_cap": int(record.terms.per_purchase_cap),
             "budget": int(record.terms.budget),
-            "expires_at": int(record.terms.expires_at),
+            "expires_at": record.terms.expires_at,
             "nonce": record.terms.nonce,
         },
         "state": {

@@ -5,9 +5,9 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
 from eth_account import Account
 from eth_account.messages import encode_typed_data
-import pytest
 
 from mandate_gateway.domain import ANY_SHOP, Cents, MerchantId, ShopHost
 from mandate_gateway.mandate import (
@@ -261,7 +261,7 @@ def test_create_mandate_accepts_any_shop_and_defaults_to_lazada_sg(tmp_path: Pat
     )
     assert default_rec.terms.merchants == frozenset({ShopHost("lazada.sg")})
 
-    any_rec, _ = create_mandate(
+    create_mandate(
         tmp_path / "any",
         treasury_private_key=treasury.key.hex(),
         budget=Cents(2000),

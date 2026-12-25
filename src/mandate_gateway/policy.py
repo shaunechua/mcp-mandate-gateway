@@ -6,13 +6,14 @@ from dataclasses import dataclass
 from typing import Literal
 
 from mandate_gateway.domain import (
-    Cents,
     MAX_CARD_CENTS,
     MIN_CARD_CENTS,
+    Cents,
     ShopHost,
     format_sgd,
 )
 from mandate_gateway.mandate import MandateState, MandateTerms
+
 
 @dataclass(frozen=True)
 class Approved:
