@@ -194,12 +194,6 @@ Run unit tests (offline, no live network calls):
 uv run pytest
 ```
 
-Run static type checks on `src`:
-
-```powershell
-uv run mypy
-```
-
 Run the live merchant MCP stdio check (launches headed Edge through `mandate-gateway serve` with a throwaway treasury address):
 
 ```powershell
