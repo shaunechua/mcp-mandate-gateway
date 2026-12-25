@@ -1,5 +1,7 @@
 # Mandate Gateway
 
+**Update:** The sandbox card-issuing endpoint, `card.straitsx.ai`, was taken offline after the hackathon ended, so live mode no longer works. You can still try the full flow in [mock mode](#mock-mode). mock is now the default mode.
+
 Mandate Gateway is an MCP stdio server that lets an AI agent shop under a human-signed spending mandate and pay on any shop that the mandate allows. It funds a disposable Avalanche Fuji agent wallet with XSGD. When the agent asks for a card, the shopper confirms the real order total in the browser, the gateway mints one StraitsX one-time sandbox card for it, and the shopper places the order.
 
 ## Architecture
