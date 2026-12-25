@@ -200,7 +200,7 @@ Run the live merchant MCP stdio check (launches headed Edge through `mandate-gat
 uv run python scripts/live_mcp_check.py
 ```
 
-## Known limits
+## Limitations
 
 - StraitsX sandbox cards are issued on Avalanche Fuji testnet and cannot pay real merchants.
 - Live card issuance requires outbound TCP 443 access to `card.straitsx.ai`.
