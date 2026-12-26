@@ -317,6 +317,7 @@ class Shop:
         now: int,
         merchant: str,
         deny_event: str,
+        expected_wallet: str | None = None,
     ) -> MandateRecord | dict[str, Any]:
         try:
             record = load_latest_mandate(
@@ -336,6 +337,23 @@ class Shop:
                 "status": "denied",
                 "code": "no_mandate",
                 "message": "No mandate found. Run 'mandate-gateway mandate create' first.",
+            }
+
+        if (
+            expected_wallet is not None
+            and record.terms.agent_wallet.lower() != expected_wallet.lower()
+        ):
+            self._audit.append(
+                deny_event,
+                merchant=merchant,
+                agent_wallet=expected_wallet,
+                active_wallet=record.terms.agent_wallet,
+                code="mandate_changed",
+            )
+            return {
+                "status": "denied",
+                "code": "mandate_changed",
+                "message": "Active mandate changed before issuance. Retry with the current mandate.",
             }
 
         if record.state.revoked_at is not None:
@@ -433,6 +451,86 @@ class Shop:
         )
         await self._browser.show_card(issued.card_html)
         return issued
+
+    async def _authorize_and_issue(
+        self,
+        *,
+        expected_wallet: str,
+        target: MerchantId | ShopHost,
+        total: Cents,
+        requested: Cents,
+    ) -> tuple[IssuedCard, Cents] | dict[str, Any]:
+        now = self._clock()
+        if isinstance(target, MerchantId):
+            shop = target.shop
+            merchant_label = target.value
+            confirm_under: Cents | None = requested
+            deny_event = "checkout_denied"
+            approve_event = "checkout_approved"
+            audit_fields = {"total_cents": int(total), "confirm_under_cents": int(requested)}
+        else:
+            shop = target
+            merchant_label = target
+            confirm_under = None
+            deny_event = "card_request_denied"
+            approve_event = "card_request_confirmed"
+            audit_fields = {"requested_cents": int(requested), "confirmed_cents": int(total)}
+
+        gate = self._load_usable_mandate(
+            now=now,
+            merchant=merchant_label,
+            deny_event=deny_event,
+            expected_wallet=expected_wallet,
+        )
+        if isinstance(gate, dict):
+            return gate
+
+        balance = self._chain.xsgd_balance(gate.terms.agent_wallet)
+        decision = authorize(
+            gate.terms,
+            gate.state,
+            shop=shop,
+            total=total,
+            confirm_under=confirm_under,
+            balance=balance,
+            now=now,
+        )
+        match decision:
+            case Denied(code=code, message=message):
+                self._audit.append(
+                    deny_event,
+                    merchant=merchant_label,
+                    agent_wallet=gate.terms.agent_wallet,
+                    code=code,
+                    **audit_fields,
+                    balance_cents=int(balance),
+                )
+                return {
+                    "status": "denied",
+                    "code": code,
+                    "message": message,
+                    "total_sgd": format_sgd(total),
+                }
+            case Approved(card_amount=card_amount):
+                pass
+
+        self._audit.append(
+            approve_event,
+            merchant=merchant_label,
+            agent_wallet=gate.terms.agent_wallet,
+            **audit_fields,
+            card_amount_cents=int(card_amount),
+        )
+
+        issued_or_error = await self._issue_and_show_card(
+            record=gate,
+            merchant_label=merchant_label,
+            total=total,
+            card_amount=card_amount,
+        )
+        if isinstance(issued_or_error, dict):
+            return issued_or_error
+        return issued_or_error, card_amount
 
     async def request_card(self, shop: ShopHost, amount: Cents) -> dict[str, Any]:
         pending = self._pending_card_request
@@ -552,63 +650,15 @@ class Shop:
             }
 
         async with self._checkout_lock:
-            fresh_now = self._clock()
-            fresh_gate = self._load_usable_mandate(
-                now=fresh_now,
-                merchant=shop,
-                deny_event="card_request_denied",
-            )
-            if isinstance(fresh_gate, dict):
-                return {**fresh_gate, "shop": shop}
-            fresh_record = fresh_gate
-
-            fresh_balance = self._chain.xsgd_balance(fresh_record.terms.agent_wallet)
-            fresh_decision = authorize(
-                fresh_record.terms,
-                fresh_record.state,
-                shop=shop,
+            outcome = await self._authorize_and_issue(
+                expected_wallet=record.terms.agent_wallet,
+                target=shop,
                 total=confirmed,
-                balance=fresh_balance,
-                now=fresh_now,
+                requested=amount,
             )
-            match fresh_decision:
-                case Denied(code=code, message=message):
-                    self._audit.append(
-                        "card_request_denied",
-                        merchant=shop,
-                        agent_wallet=fresh_record.terms.agent_wallet,
-                        code=code,
-                        requested_cents=int(amount),
-                        confirmed_cents=int(confirmed),
-                        balance_cents=int(fresh_balance),
-                    )
-                    return {
-                        "status": "denied",
-                        "shop": shop,
-                        "code": code,
-                        "message": message,
-                        "total_sgd": format_sgd(confirmed),
-                    }
-                case Approved(card_amount=card_amount):
-                    pass
-
-            self._audit.append(
-                "card_request_confirmed",
-                merchant=shop,
-                agent_wallet=fresh_record.terms.agent_wallet,
-                requested_cents=int(amount),
-                confirmed_cents=int(confirmed),
-                card_amount_cents=int(card_amount),
-            )
-
-            issued_or_error = await self._issue_and_show_card(
-                record=fresh_record,
-                merchant_label=shop,
-                total=confirmed,
-                card_amount=card_amount,
-            )
-            if isinstance(issued_or_error, dict):
-                return {**issued_or_error, "shop": shop}
+            if isinstance(outcome, dict):
+                return {**outcome, "shop": shop}
+            issued, card_amount = outcome
 
             self._added_items = {
                 merchant: items
@@ -621,7 +671,7 @@ class Shop:
                 "shop": shop,
                 "total_sgd": format_sgd(confirmed),
                 "card_amount_sgd": format_sgd(card_amount),
-                "settlement_tx": issued_or_error.settlement_tx,
+                "settlement_tx": issued.settlement_tx,
                 "message": (
                     f"The one-time card for {shop} is shown in a browser tab. "
                     "Type the card details into the shop's checkout and place the order manually."
@@ -668,54 +718,15 @@ class Shop:
                 case CheckoutOpened(total=total):
                     pass
 
-            balance = self._chain.xsgd_balance(record.terms.agent_wallet)
-            decision = authorize(
-                record.terms,
-                record.state,
-                shop=merchant.shop,
+            outcome = await self._authorize_and_issue(
+                expected_wallet=record.terms.agent_wallet,
+                target=merchant,
                 total=total,
-                confirm_under=confirm_under,
-                balance=balance,
-                now=now,
+                requested=confirm_under,
             )
-
-            match decision:
-                case Denied(code=code, message=message):
-                    self._audit.append(
-                        "checkout_denied",
-                        merchant=merchant.value,
-                        agent_wallet=record.terms.agent_wallet,
-                        code=code,
-                        total_cents=int(total),
-                        confirm_under_cents=int(confirm_under),
-                        balance_cents=int(balance),
-                    )
-                    return {
-                        "status": "denied",
-                        "code": code,
-                        "message": message,
-                        "total_sgd": format_sgd(total),
-                    }
-                case Approved(card_amount=card_amount):
-                    pass
-
-            self._audit.append(
-                "checkout_approved",
-                merchant=merchant.value,
-                agent_wallet=record.terms.agent_wallet,
-                total_cents=int(total),
-                card_amount_cents=int(card_amount),
-                confirm_under_cents=int(confirm_under),
-            )
-
-            issued_or_error = await self._issue_and_show_card(
-                record=record,
-                merchant_label=merchant.value,
-                total=total,
-                card_amount=card_amount,
-            )
-            if isinstance(issued_or_error, dict):
-                return issued_or_error
+            if isinstance(outcome, dict):
+                return outcome
+            issued, card_amount = outcome
 
             self._added_items.pop(merchant, None)
 
@@ -724,7 +735,7 @@ class Shop:
                 "merchant": merchant.value,
                 "total_sgd": format_sgd(total),
                 "card_amount_sgd": format_sgd(card_amount),
-                "settlement_tx": issued_or_error.settlement_tx,
+                "settlement_tx": issued.settlement_tx,
                 "message": (
                     "Checkout is open and the one-time card is shown in a browser tab. "
                     "Review the order and complete payment manually."
