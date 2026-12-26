@@ -88,6 +88,9 @@ class Shop:
         self._audit = AuditLog.in_state_dir(state_dir)
         self._added_items: dict[MerchantId, dict[ProductRef, int]] = {}
         self._checkout_lock = asyncio.Lock()
+        # Each merchant has one browser tab. A second navigation aborts the first, and a read
+        # could return another product's page.
+        self._tab_locks = {merchant: asyncio.Lock() for merchant in self._merchants}
         self._pending_card_request: _PendingCardRequest | None = None
 
     async def search(
@@ -107,8 +110,9 @@ class Shop:
             raise ValueError("max_price must be positive")
 
         merchant_impl = self._merchants[merchant]
-        page = await self._browser.page_for(merchant)
-        result = await merchant_impl.search(page, cleaned_query, max_price=max_price)
+        async with self._tab_locks[merchant]:
+            page = await self._browser.page_for(merchant)
+            result = await merchant_impl.search(page, cleaned_query, max_price=max_price)
         if isinstance(result, HumanActionRequired):
             return _human_action_response(result)
 
@@ -149,8 +153,9 @@ class Shop:
         }
 
     async def product_details(self, ref: ProductRef) -> dict[str, Any]:
-        page = await self._browser.page_for(ref.merchant)
-        result = await self._merchants[ref.merchant].details(page, ref)
+        async with self._tab_locks[ref.merchant]:
+            page = await self._browser.page_for(ref.merchant)
+            result = await self._merchants[ref.merchant].details(page, ref)
         if isinstance(result, HumanActionRequired):
             return _human_action_response(result)
         return {
@@ -174,8 +179,9 @@ class Shop:
             raise ValueError("qty must be an integer between 1 and 10")
 
         merchant_impl = self._merchants[ref.merchant]
-        page = await self._browser.page_for(ref.merchant)
-        result = await merchant_impl.add_to_cart(page, ref, qty)
+        async with self._tab_locks[ref.merchant]:
+            page = await self._browser.page_for(ref.merchant)
+            result = await merchant_impl.add_to_cart(page, ref, qty)
 
         match result:
             case Added(
@@ -696,10 +702,11 @@ class Shop:
                 return gate
             record = gate
 
-            expected_items = list(self._added_items.get(merchant, {}).items())
-            merchant_impl = self._merchants[merchant]
-            page = await self._browser.page_for(merchant)
-            checkout_result = await merchant_impl.open_checkout(page, expected_items)
+            async with self._tab_locks[merchant]:
+                # Read after waiting, so an add that was still running is included.
+                expected_items = list(self._added_items.get(merchant, {}).items())
+                page = await self._browser.page_for(merchant)
+                checkout_result = await self._merchants[merchant].open_checkout(page, expected_items)
 
             match checkout_result:
                 case HumanActionRequired():
