@@ -1,8 +1,8 @@
 # Mandate Gateway
 
-**Update:** The sandbox card-issuing endpoint, `card.straitsx.ai`, was taken offline after the hackathon ended, so live mode no longer works. You can still try the full flow in [mock mode](#mock-mode). mock is now the default mode.
+Mandate Gateway is an MCP stdio server that lets an AI agent shop within a spending limit you sign. You confirm the order total in the browser. The gateway checks the mandate and shows you a one-time card.
 
-Mandate Gateway is an MCP stdio server that lets an AI agent shop under a human-signed spending mandate and pay on any shop that the mandate allows. It funds a disposable Avalanche Fuji agent wallet with XSGD. When the agent asks for a card, the shopper confirms the real order total in the browser, the gateway mints one StraitsX one-time sandbox card for it, and the shopper places the order.
+The gateway defaults to [mock mode](#mock-mode), which simulates the budget and card locally. Live mode uses testnet XSGD on Avalanche Fuji. Live card issuance is unavailable because the StraitsX sandbox endpoint `card.straitsx.ai` went offline after the hackathon.
 
 ## Architecture
 
@@ -15,7 +15,7 @@ sequenceDiagram
     participant Gateway as Mandate Gateway
     participant Merchant
 
-    Shopper->>Gateway: Sign and fund a spending mandate (CLI)
+    Shopper->>Gateway: Sign a spending mandate (CLI)
     Shopper->>Agent: Ask it to shop
     Agent->>Gateway: search, add_to_cart
     Gateway->>Merchant: Search and add items in headed Edge
@@ -25,10 +25,10 @@ sequenceDiagram
     Gateway->>Shopper: Show the confirm page in headed Edge
     Shopper->>Merchant: Open checkout and read the total
     Shopper->>Gateway: Enter the total and approve
-    Gateway->>Gateway: Check the mandate again and issue a StraitsX card
+    Gateway->>Gateway: Check the mandate again and issue a card
     Gateway->>Shopper: Show the card in a new browser tab
     Gateway-->>Agent: ready_for_human_review
-    Shopper->>Merchant: Type in the card and click Place Order
+    Shopper->>Merchant: Review the order
 ```
 
 ## Trust model
@@ -43,13 +43,13 @@ The system has four actors:
 ### Key separation rules
 
 1. `mandate-gateway serve` never reads `.env` and refuses to start if `WALLET_PRIVATE_KEY` is present in its environment.
-2. Only human CLI commands (`mandate create` and `mandate revoke`) read `WALLET_PRIVATE_KEY` from `.env` to sign mandates, fund disposable wallets, or sweep unused XSGD back to the treasury.
+2. The CLI reads `WALLET_PRIVATE_KEY` from `.env` to sign mandates. Only `live` mode transfers XSGD.
 3. State lives outside the repository under `MANDATE_GATEWAY_HOME` (default `~/.mandate-gateway`), away from the host agent's working directory.
 4. Never register raw StraitsX card MCP servers (`straitsx-card-sandbox` or `straitsx-card-prod`) alongside `mandate-gateway`. Registering them lets the agent bypass the mandate and mint cards directly.
 
 ### How the mandate and the card limit spending
 
-Spending has two layers. The mandate is a pool of money with rules. Each StraitsX card is one slice that the gateway issues from that pool. The values below come from the demo command `mandate create --budget 10 --per-purchase 10 --ttl-hours 4`.
+Both modes check the same spending limits. Mock mode deducts each card's value from a local budget. This example shows how live mode funds and spends the same budget on Fuji.
 
 ```text
 Treasury wallet
@@ -83,7 +83,7 @@ The card itself is not locked to a shop. The gateway checks the shop name that t
 
 - Python 3.12 or later and `uv`.
 - Microsoft Edge installed.
-- An Avalanche Fuji treasury wallet with testnet XSGD (`0xd769410dc8772695A7f55a304d2125320A65c2a5`) and testnet AVAX for gas.
+- For `live` mode only: an Avalanche Fuji treasury wallet with testnet XSGD (`0xd769410dc8772695A7f55a304d2125320A65c2a5`) and testnet AVAX for gas.
 
 ### Install dependencies
 
@@ -93,20 +93,15 @@ uv sync
 
 ### Configure the treasury wallet
 
-Create `.env` in the repository root with your treasury key. Only CLI commands read `.env`. The `serve` command never opens it.
-
-```dotenv
-WALLET_ADDRESS=0x71D41559B55920603298e74Dd4777eaD1f0Ae03b
-WALLET_PRIVATE_KEY=0x...
-```
-
-To generate a fresh wallet, run the following command.
+Both modes need a local treasury key to sign mandates. For the demo, generate an unfunded wallet:
 
 ```powershell
 uv run mandate-gateway new-wallet
 ```
 
-If your treasury wallet has `0` Fuji AVAX, on-chain ERC-20 `transfer` and EIP-3009 `sweep` transactions fail with a gas error. Fund the treasury address with testnet AVAX from the Avalanche Fuji faucet at `https://core.app/tools/testnet-faucet/?subnet=c&token=c`.
+Copy the printed `WALLET_ADDRESS` and `WALLET_PRIVATE_KEY` lines into `.env` in the repository root. Only the CLI reads this file.
+
+In `live` mode, ERC-20 transfers and EIP-3009 sweeps require Fuji AVAX for gas. Fund the treasury address at the [Avalanche Fuji faucet](https://core.app/tools/testnet-faucet/?subnet=c&token=c).
 
 ### Register the MCP server
 
@@ -116,7 +111,7 @@ Copy the example config to `.mcp.json`.
 Copy-Item .mcp.json.example .mcp.json
 ```
 
-The config registers only `mandate-gateway serve` for Copilot CLI and Claude Code, and passes only the public treasury address through `MANDATE_GATEWAY_TREASURY`. Set that value to your treasury address, and set `MANDATE_GATEWAY_MODE` to `live` or `mock` (see [Mock mode](#mock-mode)).
+The config registers `mandate-gateway serve` for Copilot CLI and Claude Code. In `.mcp.json`, set `MANDATE_GATEWAY_TREASURY` to the public `WALLET_ADDRESS` from `.env`.
 
 `.mcp.json` is a workspace config, so each host loads the server only after you trust this repository:
 
@@ -125,13 +120,13 @@ The config registers only `mandate-gateway serve` for Copilot CLI and Claude Cod
 
 ## Demo flow
 
-### 1. Create and fund a disposable agent mandate
+### 1. Create a disposable agent mandate
 
 ```powershell
 uv run mandate-gateway mandate create --budget 10 --per-purchase 10 --ttl-hours 4
 ```
 
-The command generates a new agent EOA, signs the EIP-712 mandate with the treasury key, saves it under `~/.mandate-gateway/mandates/<agent_address>.json`, and transfers the XSGD budget from the treasury. If funding fails for lack of Fuji AVAX, the mandate stays saved and the CLI prints the agent address so you can fund it after adding AVAX.
+The CLI creates an agent wallet and signs the mandate locally with your treasury key. It saves the mandate under `~/.mandate-gateway/mandates/<agent_address>.json`. In `live` mode it also transfers the budget to the wallet on Fuji. If funding fails, the mandate stays saved.
 
 The mandate allows only `lazada.sg` by default. Pass `--shops` to allow other shops, including their subdomains:
 
@@ -143,15 +138,14 @@ uv run mandate-gateway mandate create --budget 10 --per-purchase 10 --ttl-hours 
 
 Pass `--replace` to revoke an existing active mandate while keeping its key file on disk for sweeping.
 
-### 2. Inspect status or probe connectivity
+### 2. Inspect status
 
 ```powershell
 uv run mandate-gateway status
 uv run mandate-gateway mandate show
-uv run mandate-gateway probe
 ```
 
-`probe` sends an unsigned POST to StraitsX `issue_card`, prints the decoded HTTP 402 `PAYMENT-REQUIRED` challenge when reachable, and prints Fuji XSGD and AVAX balances without signing anything.
+`status` shows the mode, active mandate, and remaining budget. `mandate show` lists all saved mandates. In live mode, `uv run mandate-gateway probe` checks Fuji balances and requests an unsigned HTTP 402 payment challenge from StraitsX.
 
 ### 3. Shop through your MCP host
 
@@ -178,13 +172,13 @@ uv run mandate-gateway mandate revoke
 uv run mandate-gateway audit verify
 ```
 
-`mandate revoke` marks the mandate revoked first, records the revocation in `audit.jsonl`, and sweeps remaining XSGD back to the treasury through an agent-signed EIP-3009 authorization. Running `mandate revoke` again safely retries the sweep if gas was missing on the first attempt.
+`mandate revoke` records the revocation in `audit.jsonl`. In `live` mode it also returns unspent XSGD to the treasury.
 
 ## Mock mode
 
-When `card.straitsx.ai` is unreachable or when you want to rehearse the full browser checkout flow without Fuji AVAX or on-chain XSGD, set `MANDATE_GATEWAY_MODE=mock` in the MCP server environment (the default is `live`).
+The CLI and MCP server default to `mock`. To use `live` mode, set `MANDATE_GATEWAY_MODE=live` in both the CLI environment and the MCP server config. `probe` requires live mode.
 
-In `mock` mode, `mandate-gateway serve` uses both `MockCardIssuer` and `MockChain`. `MockChain` computes each agent wallet's remaining balance from its signed mandate budget minus `card_amount_cents` of its `card_issued` audit entries, so `request_card` and `checkout` run the exact same policy checks as `live` mode without moving funds. The `status` tool and CLI command report the active `mode`, and issued mock cards display a browser tab with a `DEMO MOCK CARD` banner.
+Mock mode starts with the amount you set with `--budget`. Each `DEMO MOCK CARD` deducts its full value, even if you never use it. No funds move on Fuji. Search and cart actions use the merchant's website.
 
 ## Verification commands
 
@@ -194,7 +188,7 @@ Run unit tests (offline, no live network calls):
 uv run pytest
 ```
 
-Run the live merchant MCP stdio check (launches headed Edge through `mandate-gateway serve` with a throwaway treasury address):
+Run the MCP check against Lazada in Edge with mock payments and a throwaway treasury address:
 
 ```powershell
 uv run python scripts/live_mcp_check.py
@@ -203,7 +197,6 @@ uv run python scripts/live_mcp_check.py
 ## Limitations
 
 - StraitsX sandbox cards are issued on Avalanche Fuji testnet and cannot pay real merchants.
-- Live card issuance requires outbound TCP 443 access to `card.straitsx.ai`.
 - Headed browser to avoid getting flagged.
 - `request_card` does not see the cart. The shopper is the only check on which items are bought.
 - The Lazada cart and total selectors that `checkout` uses remain unverified until an operator logs in and rehearses it.
