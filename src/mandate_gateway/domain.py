@@ -18,6 +18,7 @@ Cents = NewType("Cents", int)
 ShopHost = NewType("ShopHost", str)
 ANY_SHOP = ShopHost("any")
 type GatewayMode = Literal["live", "mock"]
+DEFAULT_GATEWAY_MODE: GatewayMode = "mock"
 
 XSGD_UNITS_PER_CENT = 10_000
 MIN_CARD_CENTS = Cents(500)
@@ -110,7 +111,7 @@ def resolve_gateway_mode(
 ) -> GatewayMode:
     env = os.environ if environ is None else environ
     raw = override if override is not None else env.get("MANDATE_GATEWAY_MODE")
-    selected = (raw or "live").strip().lower()
+    selected = (raw or DEFAULT_GATEWAY_MODE).strip().lower()
     if selected == "live":
         return "live"
     if selected == "mock":

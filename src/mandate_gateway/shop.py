@@ -14,6 +14,7 @@ from mandate_gateway.audit import AuditLog
 from mandate_gateway.browser import BrowserSession
 from mandate_gateway.confirm_page import render_confirm_page
 from mandate_gateway.domain import (
+    DEFAULT_GATEWAY_MODE,
     Added,
     Cents,
     CheckoutBlocked,
@@ -70,7 +71,7 @@ class Shop:
         issuer: CardIssuer,
         merchants: Mapping[MerchantId, Merchant] | None = None,
         cardholder_name: str = DEFAULT_CARDHOLDER_NAME,
-        mode: GatewayMode = "live",
+        mode: GatewayMode = DEFAULT_GATEWAY_MODE,
         clock: Callable[[], int] | None = None,
         confirm_poll_s: float = DEFAULT_CONFIRM_POLL_S,
     ) -> None:

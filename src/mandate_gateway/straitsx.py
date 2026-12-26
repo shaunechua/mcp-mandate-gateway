@@ -17,6 +17,7 @@ import httpx
 
 from mandate_gateway.brand import BRAND_CSS, LOGO_SVG
 from mandate_gateway.domain import (
+    DEFAULT_GATEWAY_MODE,
     MAX_CARD_CENTS,
     MIN_CARD_CENTS,
     Cents,
@@ -431,7 +432,7 @@ class MockCardIssuer:
         )
 
 
-def build_card_issuer(mode: GatewayMode = "live") -> CardIssuer:
+def build_card_issuer(mode: GatewayMode = DEFAULT_GATEWAY_MODE) -> CardIssuer:
     if mode == "live":
         return StraitsXCardIssuer()
     if mode == "mock":
