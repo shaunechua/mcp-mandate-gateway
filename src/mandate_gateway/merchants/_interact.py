@@ -55,11 +55,12 @@ async def click_first_visible(page: Page, selectors: Sequence[str], *, timeout_m
         for selector in selectors:
             locator = page.locator(selector).first
             try:
-                if await locator.is_visible():
-                    await scroll_to(page, locator)
-                    await locator.click()
-                    return True
+                visible = await locator.is_visible()
             except PlaywrightError:
                 continue
+            if visible:
+                await scroll_to(page, locator)
+                await locator.click()
+                return True
         await asyncio.sleep(0.25)
     return False

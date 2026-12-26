@@ -219,8 +219,8 @@ class Shop:
                     )
                 elif not confirmed:
                     output["note"] = (
-                        "No cart confirmation signal appeared after clicking Add to Cart; "
-                        "checkout verifies the cart contents before issuing a card."
+                        "Check the quantity and minimum in the browser before requesting a card. "
+                        "Do not add the item again."
                     )
                 return output
             case QuantityNotAllowed(

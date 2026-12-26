@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import math
 import re
 from collections.abc import Mapping, Sequence
@@ -43,6 +44,8 @@ from mandate_gateway.merchants._interact import (
 
 LAZADA_BASE_URL = "https://www.lazada.sg/"
 LAZADA_CART_URL = "https://cart.lazada.sg/cart"
+
+logger = logging.getLogger(__name__)
 
 _DIGITS_RE = re.compile(r"^[0-9]+\Z")
 _PRICE_NUMBER_RE = re.compile(r"^(?:S\$|SGD|\$)?\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)\Z", re.IGNORECASE)
@@ -455,10 +458,7 @@ async def _read_pdp_quantity_limit(
     page: Page,
     sku_id: str | None,
 ) -> tuple[int | None, int | None]:
-    try:
-        raw = await page.evaluate(_PDP_QUANTITY_LIMIT_JS, sku_id)
-    except PlaywrightError:
-        return (None, None)
+    raw = await page.evaluate(_PDP_QUANTITY_LIMIT_JS, sku_id)
     return parse_quantity_limit(raw)
 
 
@@ -489,10 +489,7 @@ async def _read_shipping_options(
 ) -> tuple[ShippingOption, ...]:
     deadline = asyncio.get_running_loop().time() + timeout_s
     while True:
-        try:
-            raw = await page.evaluate(_PDP_DELIVERY_OPTIONS_JS, sku_id)
-        except PlaywrightError:
-            raw = None
+        raw = await page.evaluate(_PDP_DELIVERY_OPTIONS_JS, sku_id)
         options = parse_shipping_options(raw)
         if options or asyncio.get_running_loop().time() >= deadline:
             return options
@@ -518,14 +515,11 @@ def parse_cart_item(rows: Any, ref: ProductRef) -> tuple[int | None, int | None]
 
 async def _read_cart_item(page: Page, ref: ProductRef) -> tuple[int | None, int | None]:
     # Lazada shows some minimums only here, in a signed-in cart; the product page says 1.
-    try:
-        await page.goto(LAZADA_CART_URL, wait_until="domcontentloaded", timeout=30_000)
-        rows = page.locator(".cart-item")
-        await rows.first.wait_for(state="visible", timeout=10_000)
-        await think(1.0, 2.0)
-        return parse_cart_item(await rows.evaluate_all(_CART_ROWS_JS), ref)
-    except PlaywrightError:
-        return (None, None)
+    await page.goto(LAZADA_CART_URL, wait_until="domcontentloaded", timeout=30_000)
+    rows = page.locator(".cart-item")
+    await rows.first.wait_for(state="visible", timeout=10_000)
+    await think(1.0, 2.0)
+    return parse_cart_item(await rows.evaluate_all(_CART_ROWS_JS), ref)
 
 
 async def _set_pdp_quantity(page: Page, qty: int) -> None:
@@ -673,7 +667,15 @@ class LazadaMerchant:
 
         if not confirmed and (action := await _human_action(page, "add_to_cart")) is not None:
             return action
-        cart_qty, unmet_min_qty = await _read_cart_item(page, ref)
+        try:
+            cart_qty, unmet_min_qty = await _read_cart_item(page, ref)
+        except PlaywrightError as exc:
+            logger.warning(
+                "Cart read failed after clicking Add to Cart for %s: %s",
+                ref.encode(),
+                exc,
+            )
+            return Added(ref=ref, qty=qty, confirmed=False)
         return Added(
             ref=ref,
             qty=qty,
