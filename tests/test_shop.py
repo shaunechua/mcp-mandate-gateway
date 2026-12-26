@@ -882,3 +882,81 @@ def test_request_card_with_any_shop_mandate_allows_arbitrary_shop(tmp_path: Path
     entries = AuditLog(tmp_path / "audit.jsonl").read_entries()
     assert entries[-1].kind == "card_issued"
     assert entries[-1].data["merchant"] == "shopee.sg"
+
+
+def test_shop_checkout_denies_when_mandate_expires_during_open_checkout(tmp_path: Path) -> None:
+    treasury_addr, _ = _setup_mandate(tmp_path)
+    current_time = NOW
+
+    class SlowMerchant(FakeMerchant):
+        async def open_checkout(
+            self, page: Any, expected: Sequence[tuple[ProductRef, int]]
+        ) -> CheckoutResult:
+            nonlocal current_time
+            current_time = NOW + 3600
+            return await super().open_checkout(page, expected)
+
+    browser = FakeBrowser()
+    issuer = CountingMockIssuer()
+    shop = Shop(
+        state_dir=tmp_path,
+        treasury_address=treasury_addr,
+        browser=browser,
+        chain=FakeChain(balance=Cents(2000)),
+        issuer=issuer,
+        merchants={MerchantId.LAZADA: SlowMerchant(CheckoutOpened(total=Cents(800)))},
+        clock=lambda: current_time,
+    )
+
+    result = asyncio.run(shop.checkout(Cents(1000)))
+    assert result["status"] == "denied"
+    assert result["code"] == "expired"
+    assert result["total_sgd"] == "8.00"
+    assert issuer.issued_cards == []
+    assert browser.shown_cards == []
+
+
+def test_request_card_denies_when_mandate_replaced_while_human_deciding(tmp_path: Path) -> None:
+    treasury = Account.create()
+    first_record, _ = create_mandate(
+        tmp_path,
+        treasury_private_key=treasury.key.hex(),
+        budget=Cents(2000),
+        per_purchase_cap=Cents(1500),
+        expires_at=NOW + 3600,
+        now=NOW,
+    )
+
+    async def replace_then_approve(_html: str, _timeout: float) -> str:
+        create_mandate(
+            tmp_path,
+            treasury_private_key=treasury.key.hex(),
+            budget=Cents(2000),
+            per_purchase_cap=Cents(1500),
+            expires_at=NOW + 7200,
+            replace_existing=True,
+            now=NOW + 10,
+        )
+        return "8.00"
+
+    browser = FakeBrowser(replace_then_approve)
+    issuer = CountingMockIssuer()
+    shop = Shop(
+        state_dir=tmp_path,
+        treasury_address=treasury.address,
+        browser=browser,
+        chain=FakeChain(balance=Cents(2000)),
+        issuer=issuer,
+        clock=lambda: NOW + 15,
+    )
+
+    result = asyncio.run(shop.request_card(ShopHost("lazada.sg"), Cents(800)))
+    assert result["status"] == "denied"
+    assert result["code"] == "mandate_changed"
+    assert result["shop"] == "lazada.sg"
+    assert issuer.issued_cards == []
+    assert browser.shown_cards == []
+    entries = AuditLog(tmp_path / "audit.jsonl").read_entries()
+    assert [entry.kind for entry in entries] == ["card_requested", "card_request_denied"]
+    assert entries[-1].data["agent_wallet"] == first_record.terms.agent_wallet
+    assert entries[-1].data["code"] == "mandate_changed"
