@@ -490,12 +490,12 @@ def test_serve_environment_guard_and_mcp_tool_registration(tmp_path: Path) -> No
     async def _approve(_html: str, _timeout: float) -> str:
         return "7.25"
 
-    mock_server = create_server(
-        environ={"MANDATE_GATEWAY_TREASURY": treasury.address, "MANDATE_GATEWAY_MODE": "mock"},
+    default_server = create_server(
+        environ={"MANDATE_GATEWAY_TREASURY": treasury.address},
         state_dir=tmp_path,
         browser=FakeBrowser(_approve),
     )
-    tools = asyncio.run(mock_server.list_tools())
+    tools = asyncio.run(default_server.list_tools())
     assert {tool.name for tool in tools} == {
         "search",
         "product_details",
@@ -506,7 +506,7 @@ def test_serve_environment_guard_and_mcp_tool_registration(tmp_path: Path) -> No
         "status",
     }
 
-    mock_status_res = asyncio.run(mock_server.call_tool("status", {}))
+    mock_status_res = asyncio.run(default_server.call_tool("status", {}))
     mock_status = mock_status_res.structured_content
     assert mock_status is not None
     assert mock_status["mode"] == "mock"
@@ -514,7 +514,7 @@ def test_serve_environment_guard_and_mcp_tool_registration(tmp_path: Path) -> No
     assert mock_status["mandate"]["remaining_balance_sgd"] == "10.00"
 
     card_res = asyncio.run(
-        mock_server.call_tool("request_card", {"shop": "https://www.lazada.sg/cart", "amount_sgd": 7.0})
+        default_server.call_tool("request_card", {"shop": "https://www.lazada.sg/cart", "amount_sgd": 7.0})
     )
     card_data = card_res.structured_content
     assert card_data is not None
@@ -524,7 +524,7 @@ def test_serve_environment_guard_and_mcp_tool_registration(tmp_path: Path) -> No
     assert card_data["card_amount_sgd"] == "8.00"
 
     live_server = create_server(
-        environ={"MANDATE_GATEWAY_TREASURY": treasury.address},
+        environ={"MANDATE_GATEWAY_TREASURY": treasury.address, "MANDATE_GATEWAY_MODE": "live"},
         state_dir=tmp_path,
         browser=FakeBrowser(),
         chain=FakeChain(balance=Cents(700)),

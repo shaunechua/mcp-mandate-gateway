@@ -10,6 +10,7 @@ from eth_account.signers.local import LocalAccount
 from web3 import HTTPProvider
 
 from mandate_gateway import cli
+from mandate_gateway.audit import AuditLog
 from mandate_gateway.domain import ANY_SHOP, Cents, ShopHost
 from mandate_gateway.fuji import FujiClient
 from mandate_gateway.mandate import list_mandates
@@ -63,8 +64,9 @@ def test_corrupt_mandate_file_is_reported_without_a_traceback(
 
 
 def test_replacing_a_mandate_returns_old_funds_and_funds_the_new_wallet(
-    tmp_path: Path, treasury: LocalAccount
+    tmp_path: Path, treasury: LocalAccount, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setenv("MANDATE_GATEWAY_MODE", "live")
     create = ["mandate", "create", "--budget", "10", "--per-purchase", "10", "--ttl-hours", "4"]
     assert cli.main(create) == 0
     assert cli.main([*create, "--replace"]) == 0
@@ -107,6 +109,7 @@ def rpc_down(treasury: LocalAccount, monkeypatch: pytest.MonkeyPatch) -> None:
     def refuse(*_args: object) -> None:
         raise ConnectionError("connection refused")
 
+    monkeypatch.setenv("MANDATE_GATEWAY_MODE", "live")
     monkeypatch.setattr(HTTPProvider, "make_request", refuse)
     monkeypatch.setattr(cli, "FujiClient", FujiClient)
 
@@ -126,9 +129,8 @@ def test_mandate_create_warns_when_the_rpc_is_down(
 
 @pytest.mark.usefixtures("rpc_down")
 def test_status_still_reports_when_the_rpc_is_down_and_the_audit_log_is_corrupt(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    monkeypatch.setenv("MANDATE_GATEWAY_MODE", "mock")
     assert cli.main(CREATE) == 0
     (tmp_path / "audit.jsonl").write_text("{not json\n", encoding="utf-8")
     capsys.readouterr()
@@ -139,3 +141,59 @@ def test_status_still_reports_when_the_rpc_is_down_and_the_audit_log_is_corrupt(
     assert "connection refused" in status["treasury_balance_error"]
     assert status["active_mandate"]["remaining_xsgd_sgd"].startswith("error:")
     assert status["audit"]["valid"] is False
+
+
+@pytest.fixture
+def offline(treasury: LocalAccount, monkeypatch: pytest.MonkeyPatch) -> None:
+    def forbid(*_args: object, **_kwargs: object) -> object:
+        raise AssertionError("network access forbidden outside live mode")
+
+    monkeypatch.setattr(cli, "FujiClient", forbid)
+    monkeypatch.setattr(cli, "probe_card_api", forbid)
+
+
+@pytest.mark.usefixtures("offline")
+def test_mock_default_cli_lifecycle_stays_offline(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    assert cli.main(CREATE) == 0
+    capsys.readouterr()
+    assert cli.main(["status"]) == 0
+    status = json.loads(capsys.readouterr().out)
+    assert status["mode"] == "mock"
+    assert status["active_mandate"]["remaining_xsgd_sgd"] == "10.00"
+    assert "treasury_xsgd_sgd" not in status
+
+    first = list_mandates(tmp_path)[0]
+    audit = AuditLog.in_state_dir(tmp_path)
+    audit.append("card_issued", agent_wallet=first.terms.agent_wallet, card_amount_cents=600)
+    assert cli.main(["mandate", "show"]) == 0
+    assert json.loads(capsys.readouterr().out)["mock_xsgd_balance"] == "S$4.00"
+
+    assert cli.main([*CREATE, "--replace"]) == 0
+    assert sum(rec.state.revoked_at is None for rec in list_mandates(tmp_path)) == 1
+    assert cli.main(["mandate", "revoke"]) == 0
+    assert all(rec.state.revoked_at is not None for rec in list_mandates(tmp_path))
+    assert not {"mandate_funded", "mandate_swept"} & {e.kind for e in audit.read_entries()}
+    assert cli.main(["probe"]) == 1
+    assert "live" in capsys.readouterr().err.lower()
+
+
+@pytest.mark.usefixtures("offline")
+def test_mock_status_reports_corrupt_audit(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    assert cli.main(CREATE) == 0
+    (tmp_path / "audit.jsonl").write_text("{not json\n", encoding="utf-8")
+    capsys.readouterr()
+    assert cli.main(["status"]) == 0
+    status = json.loads(capsys.readouterr().out)
+    assert "treasury_balance_error" not in status
+    assert status["active_mandate"]["remaining_xsgd_sgd"].startswith("error:")
+    assert status["audit"]["valid"] is False
+
+
+@pytest.mark.usefixtures("offline")
+def test_invalid_mode_fails_before_mutation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    assert cli.main(CREATE) == 0
+    before = list_mandates(tmp_path)
+    monkeypatch.setenv("MANDATE_GATEWAY_MODE", "bogus")
+    assert cli.main([*CREATE, "--replace"]) == 1
+    assert cli.main(["mandate", "revoke"]) == 1
+    assert list_mandates(tmp_path) == before
