@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 from typing import Any
 
 import httpx
@@ -266,3 +267,19 @@ def test_straitsx_rejects_invalid_cardholder_name_before_signing(bad_name: str) 
 
     assert requests == []
     assert signed == []
+
+
+@pytest.mark.parametrize(
+    "bad_header",
+    [
+        "a",
+        "e30=!!!",
+        "\u00e9",
+        base64.b64encode(b"\xff\xfe").decode("ascii"),
+        base64.b64encode(b"{bad json").decode("ascii"),
+        base64.b64encode(b"[1, 2]").decode("ascii"),
+    ],
+)
+def test_decode_base64_json_rejects_malformed_inputs(bad_header: str) -> None:
+    with pytest.raises(CardIssueFailed):
+        decode_base64_json(bad_header)
