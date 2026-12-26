@@ -23,6 +23,7 @@ from mandate_gateway.domain import (
     CheckoutResult,
     MerchantId,
     Product,
+    ProductDetails,
     ProductRef,
     QuantityNotAllowed,
     ShopHost,
@@ -418,6 +419,62 @@ def test_shop_add_to_cart_flags_unmet_minimum_and_leftover_quantity(
     assert result["cart_qty"] == cart_qty
     assert result.get("min_qty") == unmet_min_qty
     assert ("note" in result) is has_note
+
+
+def test_parallel_calls_take_turns_on_the_shared_merchant_tab(tmp_path: Path) -> None:
+    treasury_addr, _ = _setup_mandate(tmp_path)
+    ref = ProductRef(MerchantId.LAZADA, "2940064947", "20221700430")
+    events: list[str] = []
+
+    async def use_tab(name: str) -> None:
+        events.append(f"{name} start")
+        await asyncio.sleep(0)
+        events.append(f"{name} end")
+
+    class SharedTabMerchant(FakeMerchant):
+        async def search(self, page: Any, query: str, max_price: Cents | None = None) -> list[Product]:
+            await use_tab("search")
+            return []
+
+        async def details(self, page: Any, ref: ProductRef) -> ProductDetails:
+            await use_tab("details")
+            return ProductDetails(ref=ref, shipping=(), min_qty=None, max_qty=None)
+
+        async def add_to_cart(self, page: Any, ref: ProductRef, qty: int) -> AddResult:
+            await use_tab("add")
+            return await super().add_to_cart(page, ref, qty)
+
+        async def open_checkout(
+            self, page: Any, expected: Sequence[tuple[ProductRef, int]]
+        ) -> CheckoutResult:
+            await use_tab("checkout")
+            return await super().open_checkout(page, expected)
+
+    merchant = SharedTabMerchant(CheckoutOpened(total=Cents(800)))
+    shop = Shop(
+        state_dir=tmp_path,
+        treasury_address=treasury_addr,
+        browser=FakeBrowser(),
+        chain=FakeChain(),
+        issuer=CountingMockIssuer(),
+        merchants={MerchantId.LAZADA: merchant},
+        clock=lambda: NOW,
+    )
+
+    async def run() -> None:
+        await asyncio.gather(
+            shop.search("nuts"),
+            shop.product_details(ref),
+            shop.product_details(ref),
+            shop.add_to_cart(ref),
+            shop.checkout(Cents(1000)),
+        )
+
+    asyncio.run(run())
+
+    names = ["search", "details", "details", "add", "checkout"]
+    assert events == [f"{name} {edge}" for name in names for edge in ("start", "end")]
+    assert merchant.expected_seen == [[(ref, 1)]]
 
 
 class AddOnlyLazada(LazadaMerchant):
