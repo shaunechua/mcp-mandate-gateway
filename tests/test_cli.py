@@ -12,7 +12,7 @@ from web3 import HTTPProvider
 from mandate_gateway import cli
 from mandate_gateway.audit import AuditLog
 from mandate_gateway.domain import ANY_SHOP, Cents, ShopHost
-from mandate_gateway.fuji import FujiClient
+from mandate_gateway.fuji import FujiClient, FujiTxUnknown
 from mandate_gateway.mandate import list_mandates
 
 
@@ -197,3 +197,42 @@ def test_invalid_mode_fails_before_mutation(tmp_path: Path, monkeypatch: pytest.
     assert cli.main([*CREATE, "--replace"]) == 1
     assert cli.main(["mandate", "revoke"]) == 1
     assert list_mandates(tmp_path) == before
+
+
+def test_unknown_fuji_tx_stops_funding_without_manual_advice(
+    treasury: LocalAccount, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def fail_fund(*_args: object) -> str:
+        raise FujiTxUnknown("Fuji transaction 0xdeadbeef outcome is unknown")
+
+    monkeypatch.setenv("MANDATE_GATEWAY_MODE", "live")
+    monkeypatch.setattr(HTTPProvider, "make_request", lambda *_: pytest.fail("network blocked"))
+    monkeypatch.setattr(_FakeFuji, "transfer_xsgd", fail_fund)
+    assert cli.main(CREATE) == 1
+    out, err = capsys.readouterr()
+    assert "0xdeadbeef" in err and "check" in err.lower() and "before retrying" in err.lower()
+    assert "fund manually" not in out.lower()
+
+
+@pytest.mark.parametrize("cmd", [[*CREATE, "--replace"], ["mandate", "revoke"]])
+def test_unknown_fuji_tx_stops_further_sweeps_and_funding(
+    treasury: LocalAccount, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], cmd: list[str]
+) -> None:
+    assert cli.main(CREATE) == 0 and cli.main([*CREATE, "--replace"]) == 0
+    capsys.readouterr()
+    sweeps = 0
+
+    def fail_sweep(*_args: object) -> str | None:
+        nonlocal sweeps
+        sweeps += 1
+        raise FujiTxUnknown("Fuji transaction 0xbad5weep outcome is unknown")
+
+    monkeypatch.setenv("MANDATE_GATEWAY_MODE", "live")
+    monkeypatch.setattr(HTTPProvider, "make_request", lambda *_: pytest.fail("network blocked"))
+    monkeypatch.setattr(_FakeFuji, "sweep_xsgd", fail_sweep)
+    monkeypatch.setattr(_FakeFuji, "transfer_xsgd", lambda *_: pytest.fail("funding must not run"))
+    assert cli.main(cmd) == 1
+    out, err = capsys.readouterr()
+    assert sweeps == 1
+    assert "0xbad5weep" in err and "check" in err.lower() and "before retrying" in err.lower()
+    assert "re-run" not in out.lower()
