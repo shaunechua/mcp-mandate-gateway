@@ -92,6 +92,10 @@ class FujiError(Exception):
     """Raised when a Fuji RPC or XSGD contract interaction fails."""
 
 
+class FujiTxUnknown(FujiError):
+    """A submission may have succeeded. Check the transaction before retrying."""
+
+
 @dataclass(frozen=True)
 class SignedEip3009:
     authorization: dict[str, Any]
@@ -237,12 +241,15 @@ def sign_eip3009_transfer(
     )
 
 
-def _read_balance(fetch: Callable[[], Any]) -> int:
+# ValueError covers RPC endpoints that answer with something other than JSON.
+_RPC_ERRORS = (OSError, ValueError, Web3Exception)
+
+
+def _rpc_call[T](action: str, fn: Callable[[], T]) -> T:
     try:
-        return int(fetch())
-    # ValueError covers RPC endpoints that answer with something other than JSON.
-    except (OSError, ValueError, Web3Exception) as exc:
-        raise FujiError(f"Fuji balance read failed: {exc}") from exc
+        return fn()
+    except _RPC_ERRORS as exc:
+        raise FujiError(f"Fuji {action} failed: {exc}") from exc
 
 
 class FujiClient:
@@ -259,22 +266,21 @@ class FujiClient:
 
     def avax_balance_wei(self, address: str) -> int:
         account = normalize_address(address)
-        return _read_balance(lambda: self._web3.eth.get_balance(account))
+        return _rpc_call("balance read", lambda: int(self._web3.eth.get_balance(account)))
 
     def xsgd_balance_units(self, address: str) -> int:
-        return _read_balance(self._token.functions.balanceOf(normalize_address(address)).call)
+        call = self._token.functions.balanceOf(normalize_address(address)).call
+        return _rpc_call("balance read", lambda: int(call()))
 
     def xsgd_balance(self, address: str) -> Cents:
         return xsgd_units_to_cents(self.xsgd_balance_units(address))
 
     def authorization_used(self, agent: str, nonce: str) -> bool:
-        nonce_bytes = parse_bytes32_hex(nonce)
-        return bool(
-            self._token.functions.authorizationState(
-                normalize_address(agent),
-                nonce_bytes,
-            ).call()
-        )
+        call = self._token.functions.authorizationState(
+            normalize_address(agent),
+            parse_bytes32_hex(nonce),
+        ).call
+        return bool(_rpc_call("authorization lookup", call))
 
     def _require_gas_balance(self, sender: str, required_wei: int) -> None:
         avax_wei = self.avax_balance_wei(sender)
@@ -294,29 +300,42 @@ class FujiClient:
     ) -> str:
         sender_account = Account.from_key(sender_private_key)
         sender = normalize_address(sender_account.address)
-        gas_price = Wei(int(self._web3.eth.gas_price))
+        try:
+            gas_price = Wei(int(self._web3.eth.gas_price))
+            if self.avax_balance_wei(sender) == 0:
+                self._require_gas_balance(sender, gas_price * 100_000)
 
-        if self.avax_balance_wei(sender) == 0:
-            self._require_gas_balance(sender, gas_price * 100_000)
+            estimated_gas = int(contract_fn.estimate_gas({"from": sender}))
+            gas_limit = int(estimated_gas * 1.2) + 5_000
+            self._require_gas_balance(sender, gas_limit * gas_price)
 
-        estimated_gas = int(contract_fn.estimate_gas({"from": sender}))
-        gas_limit = int(estimated_gas * 1.2) + 5_000
-        self._require_gas_balance(sender, gas_limit * gas_price)
+            tx_params: TxParams = {
+                "chainId": FUJI_CHAIN_ID,
+                "from": sender,
+                "nonce": self._web3.eth.get_transaction_count(sender, "pending"),
+                "gas": gas_limit,
+                "gasPrice": gas_price,
+            }
+            unsigned_tx = contract_fn.build_transaction(tx_params)
+        except _RPC_ERRORS as exc:
+            raise FujiError(f"Fuji transaction preparation failed: {exc}") from exc
 
-        tx_params: TxParams = {
-            "chainId": FUJI_CHAIN_ID,
-            "from": sender,
-            "nonce": self._web3.eth.get_transaction_count(sender, "pending"),
-            "gas": gas_limit,
-            "gasPrice": gas_price,
-        }
-        unsigned_tx = contract_fn.build_transaction(tx_params)
         signed_tx = sender_account.sign_transaction(unsigned_tx)
-        tx_hash = self._web3.eth.send_raw_transaction(signed_tx.raw_transaction)
-        receipt = self._web3.eth.wait_for_transaction_receipt(tx_hash, timeout=120)
-        if receipt["status"] != 1:
-            raise FujiError(f"Transaction reverted on Fuji: 0x{tx_hash.hex()}")
-        return "0x" + tx_hash.hex()
+        tx_hash_hex = "0x" + signed_tx.hash.hex()
+        try:
+            tx_hash = self._web3.eth.send_raw_transaction(signed_tx.raw_transaction)
+            tx_hash_hex = "0x" + tx_hash.hex()
+            receipt = self._web3.eth.wait_for_transaction_receipt(tx_hash, timeout=120)
+        except _RPC_ERRORS as exc:
+            raise FujiTxUnknown(
+                f"Fuji transaction {tx_hash_hex} outcome is unknown: {exc}"
+            ) from exc
+
+        if receipt.get("status") not in (0, 1):
+            raise FujiTxUnknown(f"Fuji transaction {tx_hash_hex} has no valid receipt status")
+        if receipt["status"] == 0:
+            raise FujiError(f"Transaction reverted on Fuji: {tx_hash_hex}")
+        return tx_hash_hex
 
     def transfer_xsgd(
         self,

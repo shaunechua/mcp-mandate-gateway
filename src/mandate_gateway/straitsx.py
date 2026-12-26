@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import binascii
 import html
 import json
 import os
@@ -94,11 +95,12 @@ def _validate_card_amount(card_amount: Cents) -> int:
 
 
 def decode_base64_json(encoded: str) -> dict[str, Any]:
+    padding = "=" * (-len(encoded) % 4)
+    padded = encoded + padding
     try:
-        padding = "=" * (-len(encoded) % 4)
-        decoded = base64.b64decode(encoded + padding)
+        decoded = base64.b64decode(padded.encode("ascii"), validate=True)
         parsed = json.loads(decoded.decode("utf-8"))
-    except Exception as exc:
+    except (binascii.Error, UnicodeError, json.JSONDecodeError) as exc:
         raise CardIssueFailed(f"Malformed PAYMENT-REQUIRED header: {exc}") from exc
     if not isinstance(parsed, dict):
         raise CardIssueFailed("PAYMENT-REQUIRED payload must decode to a JSON object")
