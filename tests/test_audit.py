@@ -40,3 +40,29 @@ def test_audit_refuses_secret_fields(tmp_path: Path) -> None:
     with pytest.raises(ValueError):
         log.append("mandate_created", nested={"agent_private_key": "0x1234"})
     assert not log.path.exists()
+
+
+def test_audit_append_reads_long_utf8_crlf_tail_and_empty_file(tmp_path: Path) -> None:
+    log = AuditLog(tmp_path / "audit.jsonl")
+    log.path.write_bytes(b"")
+    e1 = log.append("seed", note="日本語🚀é" * 1500)
+    raw = json.loads(log.path.read_text(encoding="utf-8").splitlines()[0])
+    line = json.dumps(raw, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    assert len(line.encode("utf-8")) > 10_000
+    log.path.write_bytes((line + "\r\n").encode("utf-8"))
+
+    e2 = log.append("after_crlf", ok=True)
+    assert (e2.seq, e2.prev_hash) == (2, e1.hash)
+    assert log.verify() == AuditValid(count=2, head_hash=e2.hash)
+
+
+def test_audit_append_raises_on_malformed_tail(tmp_path: Path) -> None:
+    log = AuditLog(tmp_path / "audit.jsonl")
+    log.append("seed", ok=True)
+    with log.path.open("ab") as handle:
+        handle.write(b"{broken json\r\n   \r\n")
+    before = log.path.read_bytes()
+
+    with pytest.raises(json.JSONDecodeError):
+        log.append("next", ok=True)
+    assert log.path.read_bytes() == before
