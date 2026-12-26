@@ -24,7 +24,13 @@ from mandate_gateway.domain import (
     resolve_state_dir,
     sgd_to_cents,
 )
-from mandate_gateway.fuji import ChainClient, FujiClient, FujiError, MockChain
+from mandate_gateway.fuji import (
+    ChainClient,
+    FujiClient,
+    FujiError,
+    FujiTxUnknown,
+    MockChain,
+)
 from mandate_gateway.mandate import (
     ActiveMandateExistsError,
     MandateRecord,
@@ -385,6 +391,12 @@ def main(argv: list[str] | None = None) -> int:
     try:
         result: int = args.func(args)
         return result
+    except FujiTxUnknown as exc:
+        print(
+            f"Error: {exc}. Check the transaction on Fuji before retrying.",
+            file=sys.stderr,
+        )
+        return 1
     except (
         ActiveMandateExistsError,
         CardIssueFailed,

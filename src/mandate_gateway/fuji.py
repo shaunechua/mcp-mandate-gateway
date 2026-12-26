@@ -92,7 +92,7 @@ class FujiError(Exception):
     """Raised when a Fuji RPC or XSGD contract interaction fails."""
 
 
-class FujiTxUnknown(FujiError):
+class FujiTxUnknown(Exception):
     """A submission may have succeeded. Check the transaction before retrying."""
 
 

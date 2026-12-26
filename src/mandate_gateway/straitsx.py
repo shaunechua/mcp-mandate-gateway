@@ -398,7 +398,7 @@ def _render_mock_card(card_amount: Cents, cardholder_name: str) -> str:
       <span><small>CVV</small>000</span>
     </div>
   </div>
-  <p>This is a fake card for demos. It can't pay a real shop, so don't place the order.</p>
+  <p>Demo card</p>
 </main>
 </body>
 </html>
