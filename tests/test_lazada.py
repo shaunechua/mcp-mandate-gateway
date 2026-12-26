@@ -7,6 +7,7 @@ import json
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 from playwright.async_api import Error as PlaywrightError
@@ -754,3 +755,41 @@ def test_open_checkout_blocks_when_a_visible_total_cannot_be_read() -> None:
 
     assert isinstance(result, CheckoutBlocked)
     assert result.reason == "unreadable_total"
+
+
+@pytest.mark.parametrize("failing", ["deliveryOptions", "skuInfos"])
+def test_details_propagates_browser_read_failures(monkeypatch: pytest.MonkeyPatch, failing: str) -> None:
+    page = _FakeDetailsPage(None)
+    evaluate = page.evaluate
+
+    async def fail_on(script: str, sku_id: str | None = None) -> Any:
+        if failing in script:
+            raise PlaywrightError("read failed")
+        return await evaluate(script, sku_id)
+
+    monkeypatch.setattr(page, "evaluate", fail_on)
+    with pytest.raises(PlaywrightError):
+        asyncio.run(LazadaMerchant(shipping_timeout_s=0).details(page, PEANUTS))
+
+
+def test_add_to_cart_propagates_quantity_limit_read_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+    page = _FakeAddToCartPage(show_success_after_click=True)
+    monkeypatch.setattr(page, "evaluate", AsyncMock(side_effect=PlaywrightError("detached")))
+    with pytest.raises(PlaywrightError):
+        asyncio.run(LazadaMerchant(confirm_timeout_s=0.05).add_to_cart(page, PEANUTS, qty=1))
+    assert page.clicked is False
+
+
+def test_add_to_cart_returns_unconfirmed_when_cart_read_fails(monkeypatch: pytest.MonkeyPatch) -> None:
+    page = _FakeAddToCartPage(show_success_after_click=True)
+    goto = page.goto
+
+    async def fail_cart(url: str, **kwargs: Any) -> None:
+        if "cart.lazada.sg" in url:
+            raise PlaywrightError("cart failed")
+        await goto(url, **kwargs)
+
+    monkeypatch.setattr(page, "goto", fail_cart)
+    result = asyncio.run(LazadaMerchant(confirm_timeout_s=0.05).add_to_cart(page, PEANUTS, qty=1))
+    assert page.clicked is True
+    assert result == Added(ref=PEANUTS, qty=1, confirmed=False)

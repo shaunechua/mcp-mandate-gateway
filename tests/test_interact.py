@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+from unittest.mock import AsyncMock, Mock
 
 import pytest
+from playwright.async_api import Error as PlaywrightError
 
 from mandate_gateway.merchants import _interact
 
@@ -47,3 +49,15 @@ def test_scroll_to_wheels_in_small_steps_until_element_is_mid_screen(
     assert len(page.mouse.deltas) > 1
     assert all(abs(d) <= 450 and d * expected_direction > 0 for d in page.mouse.deltas)
     assert abs(distance_to_center - sum(page.mouse.deltas)) <= 80
+
+
+def test_click_first_visible_stops_retrying_after_click_fails() -> None:
+    page = Mock()
+    button = page.locator.return_value.first
+    button.is_visible = AsyncMock(return_value=True)
+    button.bounding_box = AsyncMock(return_value=None)
+    button.click = AsyncMock(side_effect=[PlaywrightError("detached"), None])
+
+    with pytest.raises(PlaywrightError):
+        asyncio.run(_interact.click_first_visible(page, ("a", "b"), timeout_ms=200))
+    button.click.assert_awaited_once()
