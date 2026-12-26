@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import time
 from dataclasses import asdict, dataclass
@@ -10,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 GENESIS_HASH = "0" * 64
+_TAIL_CHUNK_SIZE = 4096
 _FORBIDDEN_AUDIT_KEYS = frozenset({
     "card_html",
     "private_key",
@@ -78,6 +80,26 @@ def _compute_entry_hash(
     return hashlib.sha256(canonical).hexdigest()
 
 
+def _read_last_nonblank_line(path: Path) -> str | None:
+    with path.open("rb") as handle:
+        pos = handle.seek(0, io.SEEK_END)
+        buf = b""
+        while pos > 0:
+            read_size = min(_TAIL_CHUNK_SIZE, pos)
+            pos -= read_size
+            handle.seek(pos)
+            buf = handle.read(read_size) + buf
+            trimmed = buf.rstrip(b" \t\r\n")
+            if not trimmed:
+                buf = b""
+                continue
+            _, sep, tail = trimmed.rpartition(b"\n")
+            if sep or pos == 0:
+                return tail.decode("utf-8")
+            buf = trimmed
+    return None
+
+
 class AuditLog:
     def __init__(self, path: Path) -> None:
         self._path = path
@@ -98,13 +120,9 @@ class AuditLog:
         prev_hash = GENESIS_HASH
         seq = 1
         if self._path.exists():
-            lines = [
-                line
-                for line in self._path.read_text(encoding="utf-8").splitlines()
-                if line.strip()
-            ]
-            if lines:
-                last = json.loads(lines[-1])
+            last_line = _read_last_nonblank_line(self._path)
+            if last_line is not None:
+                last = json.loads(last_line)
                 seq = int(last["seq"]) + 1
                 prev_hash = str(last["hash"])
 
