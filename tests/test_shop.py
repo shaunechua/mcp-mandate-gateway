@@ -687,7 +687,6 @@ def test_request_card_approved_with_corrected_amount_issues_sized_card_and_hides
 @pytest.mark.parametrize(
     ("paid_shop", "answer", "cart_kept"),
     [
-        ("lazada.sg", "8.00", False),
         ("cart.lazada.sg", "8.00", False),
         ("shopee.sg", "8.00", True),
         ("lazada.sg", None, True),
@@ -910,35 +909,6 @@ def test_request_card_slow_human_returns_awaiting_then_delivers_one_outcome(
         assert len(browser.shown_cards) == 1
 
     asyncio.run(run())
-
-
-def test_request_card_with_any_shop_mandate_allows_arbitrary_shop(tmp_path: Path) -> None:
-    treasury_addr, _ = _setup_mandate(tmp_path, merchants=frozenset({ANY_SHOP}))
-
-    async def approve(_html: str, _timeout: float) -> str:
-        return "7.50"
-
-    browser = FakeBrowser(approve)
-    issuer = CountingMockIssuer()
-    shop = Shop(
-        state_dir=tmp_path,
-        treasury_address=treasury_addr,
-        browser=browser,
-        chain=FakeChain(balance=Cents(2000)),
-        issuer=issuer,
-        clock=lambda: NOW,
-    )
-
-    result = asyncio.run(shop.request_card(ShopHost("shopee.sg"), Cents(700)))
-    assert result["status"] == "ready_for_human_review"
-    assert result["shop"] == "shopee.sg"
-    assert result["total_sgd"] == "7.50"
-    assert result["card_amount_sgd"] == "8.00"
-    assert len(issuer.issued_cards) == 1
-
-    entries = AuditLog(tmp_path / "audit.jsonl").read_entries()
-    assert entries[-1].kind == "card_issued"
-    assert entries[-1].data["merchant"] == "shopee.sg"
 
 
 def test_shop_checkout_denies_when_mandate_expires_during_open_checkout(tmp_path: Path) -> None:

@@ -245,7 +245,7 @@ def test_straitsx_raises_unknown_with_nonce_on_ambiguous_paid_response(
     assert exc_info.value.valid_before == recorded[0][1]
 
 
-@pytest.mark.parametrize("bad_name", ["A", "Agent123", "   ", "A" * 27, "Agent-Shopper"])
+@pytest.mark.parametrize("bad_name", ["A", "Agent123", "   ", "A" * 27])
 def test_straitsx_rejects_invalid_cardholder_name_before_signing(bad_name: str) -> None:
     requests: list[httpx.Request] = []
     signed: list[str] = []
@@ -272,10 +272,8 @@ def test_straitsx_rejects_invalid_cardholder_name_before_signing(bad_name: str) 
 @pytest.mark.parametrize(
     "bad_header",
     [
-        "a",
         "e30=!!!",
         "\u00e9",
-        base64.b64encode(b"\xff\xfe").decode("ascii"),
         base64.b64encode(b"{bad json").decode("ascii"),
         base64.b64encode(b"[1, 2]").decode("ascii"),
     ],

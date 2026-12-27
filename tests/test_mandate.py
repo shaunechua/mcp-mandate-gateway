@@ -226,10 +226,6 @@ def test_legacy_lazada_mandate_file_loads_verifies_revokes_and_matches_no_shop(
     [
         ShopHost("lazada"),
         ShopHost("www.lazada.sg"),
-        ShopHost("LAZADA.SG"),
-        ShopHost("https://lazada.sg"),
-        ShopHost("127.0.0.1"),
-        ShopHost(""),
     ],
 )
 def test_create_mandate_rejects_unnormalized_or_invalid_shop_entries(

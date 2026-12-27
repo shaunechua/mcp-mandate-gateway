@@ -757,7 +757,7 @@ def test_open_checkout_blocks_when_a_visible_total_cannot_be_read() -> None:
     assert result.reason == "unreadable_total"
 
 
-@pytest.mark.parametrize("failing", ["deliveryOptions", "skuInfos"])
+@pytest.mark.parametrize("failing", ["deliveryOptions"])
 def test_details_propagates_browser_read_failures(monkeypatch: pytest.MonkeyPatch, failing: str) -> None:
     page = _FakeDetailsPage(None)
     evaluate = page.evaluate

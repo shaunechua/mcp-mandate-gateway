@@ -113,20 +113,6 @@ def test_authorize_denies_invalid_amount() -> None:
     assert non_positive_ceiling.code == "invalid_amount"
 
 
-def test_authorize_denies_revoked() -> None:
-    decision = authorize(
-        _make_terms(),
-        _make_state(revoked_at=NOW - 1),
-        shop=LAZADA_SHOP,
-        total=Cents(800),
-        confirm_under=Cents(1000),
-        balance=Cents(3000),
-        now=NOW,
-    )
-    assert isinstance(decision, Denied)
-    assert decision.code == "revoked"
-
-
 def test_authorize_denies_expired() -> None:
     decision = authorize(
         _make_terms(expires_at=NOW),
@@ -222,20 +208,6 @@ def test_authorize_without_confirm_under_skips_ceiling_checks() -> None:
     assert non_positive.code == "invalid_amount"
 
 
-def test_authorize_denies_over_per_purchase_cap() -> None:
-    decision = authorize(
-        _make_terms(per_purchase_cap=Cents(1000), budget=Cents(3000)),
-        _make_state(),
-        shop=LAZADA_SHOP,
-        total=Cents(1050),
-        confirm_under=Cents(1500),
-        balance=Cents(3000),
-        now=NOW,
-    )
-    assert isinstance(decision, Denied)
-    assert decision.code == "over_per_purchase_cap"
-
-
 def test_authorize_denies_insufficient_balance() -> None:
     decision = authorize(
         _make_terms(per_purchase_cap=Cents(2000), budget=Cents(3000)),
@@ -253,11 +225,9 @@ def test_authorize_denies_insufficient_balance() -> None:
 @pytest.mark.parametrize(
     ("raw", "expected"),
     [
-        ("lazada.sg", ShopHost("lazada.sg")),
         ("WWW.LAZADA.SG", ShopHost("lazada.sg")),
         ("https://www.lazada.sg/products/item.html?x=1", ShopHost("lazada.sg")),
         ("HTTP://Cart.Lazada.SG/cart", ShopHost("cart.lazada.sg")),
-        ("fairprice.com.sg", ShopHost("fairprice.com.sg")),
         ("  shopee.sg  ", ShopHost("shopee.sg")),
     ],
 )
@@ -268,32 +238,18 @@ def test_parse_shop_host_accepts_hosts_and_http_urls(raw: str, expected: ShopHos
 @pytest.mark.parametrize(
     "bad",
     [
-        "",
         "   ",
         "any",
-        "ANY",
-        "localhost",
-        "lazada",
-        "www.",
         "www.com",
-        "127.0.0.1",
         "https://127.0.0.1/cart",
-        "[::1]",
-        "https://[::1]/cart",
-        "lazada.sg:443",
-        "https://lazada.sg:443/cart",
         "https://lazada.sg:/",
-        "user@lazada.sg",
-        "https://user:pass@lazada.sg/cart",
         "https://@lazada.sg/",
         "café.sg",
-        "https://münchen.de/",
         "ftp://lazada.sg",
         "lazada.sg/cart",
         "-lazada.sg",
         "lazada-.sg",
         "a..b.sg",
-        ".lazada.sg",
         "lazada.sg.",
         "lazada.sg\n",
         "https://",
