@@ -22,6 +22,9 @@ class _FakeFuji:
 
     balances: ClassVar[dict[str, int]] = {}
 
+    def xsgd_balance(self, address: str) -> Cents:
+        return Cents(self.balances.get(address, 0))
+
     def transfer_xsgd(self, treasury_private_key: str, to_address: str, amount: Cents) -> str:
         treasury = Account.from_key(treasury_private_key).address
         if self.balances.get(treasury, 0) < amount:
@@ -259,3 +262,52 @@ def test_unknown_fuji_tx_stops_further_sweeps_and_funding(
     assert sweeps == 1
     assert "0xbad5weep" in err and "check" in err.lower() and "before retrying" in err.lower()
     assert "re-run" not in out.lower()
+
+
+def test_mandate_recover_sweeps_stranded_xsgd_even_after_database_is_deleted(
+    tmp_path: Path,
+    treasury: LocalAccount,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setenv("MANDATE_GATEWAY_MODE", "live")
+    assert cli.main(CREATE) == 0
+    funded_wallet = list_mandates(tmp_path)[0].terms.agent_wallet
+    assert _FakeFuji.balances[funded_wallet] == 1000
+    assert _FakeFuji.balances[treasury.address] == 0
+
+    # Wipe the entire local gateway database, simulating accidental deletion.
+    for path in tmp_path.glob("gateway.db*"):
+        path.unlink()
+    capsys.readouterr()
+
+    assert cli.main(["mandate", "recover", "--gap-limit", "3", "--dry-run"]) == 0
+    dry_out = capsys.readouterr().out
+    assert funded_wallet in dry_out
+    assert _FakeFuji.balances[funded_wallet] == 1000
+
+    assert cli.main(["mandate", "recover", "--gap-limit", "3"]) == 0
+    out = capsys.readouterr().out
+    assert "Recovered S$10.00 XSGD" in out
+    assert _FakeFuji.balances[funded_wallet] == 0
+    assert _FakeFuji.balances[treasury.address] == 1000
+
+
+def test_mandate_recover_skips_active_wallet_unless_include_active_is_passed(
+    tmp_path: Path,
+    treasury: LocalAccount,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setenv("MANDATE_GATEWAY_MODE", "live")
+    assert cli.main(CREATE) == 0
+    funded_wallet = list_mandates(tmp_path)[0].terms.agent_wallet
+    capsys.readouterr()
+
+    assert cli.main(["mandate", "recover", "--gap-limit", "3"]) == 0
+    assert "Skipping active mandate wallet" in capsys.readouterr().out
+    assert _FakeFuji.balances[funded_wallet] == 1000
+
+    assert cli.main(["mandate", "recover", "--gap-limit", "3", "--include-active"]) == 0
+    assert _FakeFuji.balances[funded_wallet] == 0
+    assert _FakeFuji.balances[treasury.address] == 1000

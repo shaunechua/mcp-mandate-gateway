@@ -1,7 +1,8 @@
-"""Signed spending mandates and disposable agent wallet storage."""
+"""Signed spending mandates and deterministic disposable agent wallet derivation."""
 
 from __future__ import annotations
 
+import hmac
 import secrets
 import time
 from dataclasses import dataclass
@@ -10,6 +11,7 @@ from typing import Any
 
 from eth_account import Account
 from eth_account.messages import encode_typed_data
+from eth_account.signers.local import LocalAccount
 from eth_typing import ChecksumAddress
 from web3 import Web3
 
@@ -34,6 +36,24 @@ from mandate_gateway.store import (
 FUJI_CHAIN_ID = 43113
 MANDATE_DOMAIN_NAME = "MandateGateway"
 MANDATE_DOMAIN_VERSION = "1"
+_DISPOSABLE_WALLET_SALT = b"MandateGateway:disposable-wallet:v1"
+_SECP256K1_N = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141
+
+
+def derive_agent_account(treasury_private_key: str, index: int) -> LocalAccount:
+    """Derive a deterministic disposable EOA from the treasury key and index via HKDF-SHA256."""
+    if isinstance(index, bool) or not isinstance(index, int) or index < 0:
+        raise ValueError(f"derivation index must be a non-negative integer: {index!r}")
+    ikm = bytes(Account.from_key(treasury_private_key).key)
+    prk = hmac.digest(_DISPOSABLE_WALLET_SALT, ikm, "sha256")
+    attempt = 0
+    while True:
+        info = f"chain:{FUJI_CHAIN_ID}:index:{index}:attempt:{attempt}".encode("ascii")
+        okm = hmac.digest(prk, info + b"\x01", "sha256")
+        scalar = int.from_bytes(okm, "big")
+        if 1 <= scalar < _SECP256K1_N:
+            return Account.from_key(okm)
+        attempt += 1
 
 
 class MandateVerificationError(Exception):
@@ -310,10 +330,16 @@ def create_mandate(
 ) -> tuple[MandateRecord, list[MandateRecord]]:
     current_ts = int(time.time()) if now is None else now
     treasury_account = Account.from_key(treasury_private_key)
-    agent_account = Account.create()
+    treasury_addr = normalize_address(treasury_account.address)
+    store = GatewayStore(state_dir)
+    try:
+        derivation_index = store.next_derivation_index(treasury_addr)
+    except StoreError as exc:
+        raise MandateVerificationError(str(exc)) from exc
+    agent_account = derive_agent_account(treasury_private_key, derivation_index)
 
     terms = MandateTerms(
-        treasury=normalize_address(treasury_account.address),
+        treasury=treasury_addr,
         agent_wallet=normalize_address(agent_account.address),
         merchants=merchants,
         per_purchase_cap=per_purchase_cap,
@@ -330,10 +356,11 @@ def create_mandate(
             revoked_at=None,
             agent_private_key="0x" + agent_account.key.hex(),
             created_at=current_ts,
+            derivation_index=derivation_index,
         ),
     )
     try:
-        revoked_rows = GatewayStore(state_dir).save_mandate(
+        revoked_rows = store.save_mandate(
             _record_to_row(record),
             replace_existing=replace_existing,
             revoke_active_at=current_ts,

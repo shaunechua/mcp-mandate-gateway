@@ -6,6 +6,7 @@ import argparse
 import asyncio
 import json
 import os
+import sqlite3
 import sys
 import time
 from pathlib import Path
@@ -17,6 +18,7 @@ from eth_account import Account
 from mandate_gateway.audit import AuditBroken, AuditLog, AuditValid
 from mandate_gateway.domain import (
     ANY_SHOP,
+    Cents,
     ShopHost,
     format_sgd,
     parse_shop_host,
@@ -36,6 +38,7 @@ from mandate_gateway.mandate import (
     MandateRecord,
     MandateVerificationError,
     create_mandate,
+    derive_agent_account,
     latest_mandate,
     list_mandates,
     mark_mandate_revoked,
@@ -180,6 +183,7 @@ def _cmd_mandate_show(_args: argparse.Namespace) -> int:
             balance_text = f"unavailable ({exc})"
         summary = {
             "index": idx,
+            "derivation_index": rec.state.derivation_index,
             "mode": mode,
             "state": "revoked" if rec.state.revoked_at is not None else "active",
             "treasury": rec.terms.treasury,
@@ -221,6 +225,101 @@ def _cmd_mandate_revoke(_args: argparse.Namespace) -> int:
         print("Re-run 'mandate-gateway mandate revoke' once the treasury wallet has Fuji AVAX.")
         return 1
     return 0
+
+
+def _cmd_mandate_recover(args: argparse.Namespace) -> int:
+    mode = resolve_gateway_mode()
+    if mode != "live":
+        raise ValueError("mandate recover requires live mode (set MANDATE_GATEWAY_MODE=live).")
+    gap_limit = int(args.gap_limit)
+    start_index = int(args.start_index)
+    max_index = int(args.max_index)
+    if gap_limit < 1:
+        raise ValueError("--gap-limit must be at least 1")
+    if start_index < 0:
+        raise ValueError("--start-index must be non-negative")
+    if max_index < start_index:
+        raise ValueError("--max-index must be >= --start-index")
+
+    treasury_key = _require_treasury_key()
+    treasury = normalize_address(Account.from_key(treasury_key).address)
+    state_dir = resolve_state_dir()
+    fuji = FujiClient()
+    audit = AuditLog.in_state_dir(state_dir)
+
+    active_wallets: set[str] = set()
+    try:
+        for rec in list_mandates(state_dir):
+            if rec.state.revoked_at is None and rec.terms.treasury == treasury:
+                active_wallets.add(rec.terms.agent_wallet.lower())
+    except (MandateVerificationError, StoreError) as exc:
+        print(
+            f"WARNING: Could not inspect local gateway.db ({exc}); scanning derived wallets directly.",
+            file=sys.stderr,
+        )
+
+    consecutive_empty = 0
+    scanned = 0
+    found = 0
+    recovered_cents = 0
+    failures: list[str] = []
+
+    for index in range(start_index, max_index + 1):
+        account = derive_agent_account(treasury_key, index)
+        addr = normalize_address(account.address)
+        scanned += 1
+        balance = fuji.xsgd_balance(addr)
+        if int(balance) == 0:
+            consecutive_empty += 1
+            if consecutive_empty >= gap_limit:
+                break
+            continue
+
+        consecutive_empty = 0
+        found += 1
+        if addr.lower() in active_wallets and not args.include_active:
+            print(
+                f"Skipping active mandate wallet index={index} ({addr}): "
+                f"S${format_sgd(balance)} XSGD (pass --include-active to sweep it)."
+            )
+            continue
+
+        if args.dry_run:
+            print(f"Found index={index} ({addr}): S${format_sgd(balance)} XSGD")
+            continue
+
+        try:
+            tx_hash = fuji.sweep_xsgd("0x" + account.key.hex(), treasury_key)
+        except FujiError as exc:
+            failures.append(f"Sweeping index={index} ({addr}) failed: {exc}")
+            continue
+        if tx_hash is None:
+            continue
+
+        recovered_cents += int(balance)
+        try:
+            audit.append(
+                "mandate_recovered",
+                agent_wallet=addr,
+                treasury=treasury,
+                derivation_index=index,
+                amount_cents=int(balance),
+                tx=tx_hash,
+            )
+        except (StoreError, sqlite3.DatabaseError, OSError) as exc:
+            print(f"WARNING: Sweep succeeded ({tx_hash}) but audit write failed: {exc}", file=sys.stderr)
+        print(
+            f"Recovered S${format_sgd(balance)} XSGD from index={index} ({addr}) "
+            f"to treasury {treasury}: {tx_hash}"
+        )
+
+    for failure in failures:
+        print(failure, file=sys.stderr)
+    print(
+        f"Scanned {scanned} derived wallet(s): found {found} funded, "
+        f"recovered S${format_sgd(Cents(recovered_cents))} XSGD."
+    )
+    return 1 if failures else 0
 
 
 def _active_mandate(state_dir: Path) -> MandateRecord | None:
@@ -360,6 +459,40 @@ def build_parser() -> argparse.ArgumentParser:
         "revoke",
         help="Revoke the active mandate (and sweep XSGD to treasury in live mode).",
     ).set_defaults(func=_cmd_mandate_revoke)
+
+    recover_parser = mandate_sub.add_parser(
+        "recover",
+        help="Derive disposable wallets from WALLET_PRIVATE_KEY and sweep stranded XSGD on Fuji (live mode).",
+    )
+    recover_parser.add_argument(
+        "--gap-limit",
+        type=int,
+        default=20,
+        help="Stop after this many consecutive empty derived wallets (default: 20).",
+    )
+    recover_parser.add_argument(
+        "--start-index",
+        type=int,
+        default=0,
+        help="First derivation index to scan (default: 0).",
+    )
+    recover_parser.add_argument(
+        "--max-index",
+        type=int,
+        default=200,
+        help="Maximum derivation index to scan (default: 200).",
+    )
+    recover_parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="List funded derived wallets without sweeping.",
+    )
+    recover_parser.add_argument(
+        "--include-active",
+        action="store_true",
+        help="Also sweep wallets that match a currently active local mandate.",
+    )
+    recover_parser.set_defaults(func=_cmd_mandate_recover)
 
     sub.add_parser("status", help="Show treasury, active mandate, and audit chain status.").set_defaults(
         func=_cmd_status

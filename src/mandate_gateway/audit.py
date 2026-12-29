@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import sqlite3
 import time
 from collections.abc import Generator
@@ -12,6 +11,11 @@ from contextlib import closing, contextmanager
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
+
+from mandate_gateway.permissions import (
+    ensure_private_dir,
+    restrict_path_to_current_user,
+)
 
 DB_FILENAME = "gateway.db"
 GENESIS_HASH = "0" * 64
@@ -102,7 +106,7 @@ def compute_entry_hash(
 
 def connect_sqlite(path: Path) -> sqlite3.Connection:
     existed = path.exists()
-    path.parent.mkdir(parents=True, exist_ok=True)
+    ensure_private_dir(path.parent)
     conn = sqlite3.connect(path, timeout=_SQLITE_TIMEOUT_S, isolation_level=None)
     conn.row_factory = sqlite3.Row
     try:
@@ -110,8 +114,12 @@ def connect_sqlite(path: Path) -> sqlite3.Connection:
         conn.execute("PRAGMA journal_mode = WAL")
         conn.execute("PRAGMA synchronous = FULL")
         conn.execute("PRAGMA foreign_keys = ON")
-        if not existed and os.name != "nt":
-            os.chmod(path, 0o600)
+        if not existed:
+            restrict_path_to_current_user(path, is_dir=False)
+            for suffix in ("-wal", "-shm"):
+                sidecar = path.with_name(path.name + suffix)
+                if sidecar.exists():
+                    restrict_path_to_current_user(sidecar, is_dir=False)
     except Exception:
         conn.close()
         raise

@@ -260,17 +260,20 @@ class GatewayStore:
                     ),
                 )
                 if record_audit:
+                    created_data: dict[str, object] = {
+                        "treasury": row.treasury,
+                        "agent_wallet": row.agent_wallet,
+                        "merchants": sorted(row.merchants),
+                        "budget_cents": int(row.budget),
+                        "per_purchase_cap_cents": int(row.per_purchase_cap),
+                        "expires_at": row.expires_at,
+                    }
+                    if row.derivation_index is not None:
+                        created_data["derivation_index"] = row.derivation_index
                     append_audit_tx(
                         conn,
                         "mandate_created",
-                        {
-                            "treasury": row.treasury,
-                            "agent_wallet": row.agent_wallet,
-                            "merchants": sorted(row.merchants),
-                            "budget_cents": int(row.budget),
-                            "per_purchase_cap_cents": int(row.per_purchase_cap),
-                            "expires_at": row.expires_at,
-                        },
+                        created_data,
                         ts=row.created_at,
                     )
                 return revoked

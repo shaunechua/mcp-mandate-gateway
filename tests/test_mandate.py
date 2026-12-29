@@ -20,6 +20,7 @@ from mandate_gateway.mandate import (
     MandateVerificationError,
     build_mandate_typed_data,
     create_mandate,
+    derive_agent_account,
     list_mandates,
     load_latest_mandate,
     mark_mandate_revoked,
@@ -271,3 +272,37 @@ def test_create_mandate_accepts_any_shop_and_defaults_to_lazada_sg(tmp_path: Pat
     assert loaded is not None
     assert loaded.terms.merchants == frozenset({ANY_SHOP})
     assert loaded.terms.allows(ShopHost("shopee.sg"))
+
+
+def test_disposable_wallets_derive_deterministically_with_monotonic_indices(tmp_path: Path) -> None:
+    treasury = Account.create()
+    key = treasury.key.hex()
+
+    first, _ = create_mandate(
+        tmp_path,
+        treasury_private_key=key,
+        budget=Cents(1000),
+        per_purchase_cap=Cents(1000),
+        expires_at=NOW + 3600,
+        now=NOW,
+    )
+    second, _ = create_mandate(
+        tmp_path,
+        treasury_private_key=key,
+        budget=Cents(1000),
+        per_purchase_cap=Cents(1000),
+        expires_at=NOW + 7200,
+        replace_existing=True,
+        now=NOW + 1,
+    )
+
+    assert first.state.derivation_index == 0
+    assert second.state.derivation_index == 1
+    assert first.terms.agent_wallet == derive_agent_account(key, 0).address
+    assert second.terms.agent_wallet == derive_agent_account(key, 1).address
+    assert first.state.agent_private_key == "0x" + derive_agent_account(key, 0).key.hex()
+    assert second.state.agent_private_key == "0x" + derive_agent_account(key, 1).key.hex()
+    assert derive_agent_account(key, 0).address != derive_agent_account(Account.create().key.hex(), 0).address
+
+    with pytest.raises(ValueError):
+        derive_agent_account(key, -1)
