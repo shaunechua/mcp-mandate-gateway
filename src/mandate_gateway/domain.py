@@ -335,16 +335,4 @@ class HumanActionRequired:
     hint: str
 
 
-@dataclass(frozen=True)
-class CheckoutOpened:
-    total: Cents
-
-
-@dataclass(frozen=True)
-class CheckoutBlocked:
-    reason: Literal["empty_cart", "unexpected_cart_items", "unreadable_total"]
-    detail: str
-
-
 type AddResult = Added | QuantityNotAllowed | HumanActionRequired
-type CheckoutResult = CheckoutOpened | HumanActionRequired | CheckoutBlocked

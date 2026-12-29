@@ -54,7 +54,6 @@ def test_authorize_approved_and_card_sizing() -> None:
         state,
         shop=LAZADA_SHOP,
         total=Cents(167),
-        confirm_under=Cents(500),
         balance=Cents(3000),
         now=NOW,
     )
@@ -65,7 +64,6 @@ def test_authorize_approved_and_card_sizing() -> None:
         state,
         shop=LAZADA_SHOP,
         total=Cents(1230),
-        confirm_under=Cents(1500),
         balance=Cents(3000),
         now=NOW,
     )
@@ -76,7 +74,6 @@ def test_authorize_approved_and_card_sizing() -> None:
         state,
         shop=LAZADA_SHOP,
         total=Cents(3001),
-        confirm_under=Cents(3500),
         balance=Cents(5000),
         now=NOW,
     )
@@ -93,24 +90,11 @@ def test_authorize_denies_invalid_amount() -> None:
         state,
         shop=LAZADA_SHOP,
         total=Cents(0),
-        confirm_under=Cents(1000),
         balance=Cents(3000),
         now=NOW,
     )
     assert isinstance(zero_total, Denied)
     assert zero_total.code == "invalid_amount"
-
-    non_positive_ceiling = authorize(
-        terms,
-        state,
-        shop=LAZADA_SHOP,
-        total=Cents(500),
-        confirm_under=Cents(0),
-        balance=Cents(3000),
-        now=NOW,
-    )
-    assert isinstance(non_positive_ceiling, Denied)
-    assert non_positive_ceiling.code == "invalid_amount"
 
 
 def test_authorize_denies_expired() -> None:
@@ -119,7 +103,6 @@ def test_authorize_denies_expired() -> None:
         _make_state(),
         shop=LAZADA_SHOP,
         total=Cents(800),
-        confirm_under=Cents(1000),
         balance=Cents(3000),
         now=NOW,
     )
@@ -133,7 +116,6 @@ def test_authorize_denies_merchant_not_allowed() -> None:
         _make_state(),
         shop=LAZADA_SHOP,
         total=Cents(800),
-        confirm_under=Cents(1000),
         balance=Cents(3000),
         now=NOW,
     )
@@ -141,37 +123,7 @@ def test_authorize_denies_merchant_not_allowed() -> None:
     assert decision.code == "merchant_not_allowed"
 
 
-def test_authorize_denies_over_ceiling_at_exact_boundary() -> None:
-    decision = authorize(
-        _make_terms(),
-        _make_state(),
-        shop=LAZADA_SHOP,
-        total=Cents(1000),
-        confirm_under=Cents(1000),
-        balance=Cents(3000),
-        now=NOW,
-    )
-    assert isinstance(decision, Denied)
-    assert decision.code == "over_ceiling"
-
-
-def test_authorize_denies_card_over_ceiling_for_small_total_with_low_ceiling() -> None:
-    decision = authorize(
-        _make_terms(),
-        _make_state(),
-        shop=LAZADA_SHOP,
-        total=Cents(167),
-        confirm_under=Cents(300),
-        balance=Cents(3000),
-        now=NOW,
-    )
-    assert isinstance(decision, Denied)
-    assert decision.code == "card_over_ceiling"
-    assert "$5" in decision.message
-    assert "5.00" in decision.message
-
-
-def test_authorize_without_confirm_under_skips_ceiling_checks() -> None:
+def test_authorize_enforces_per_purchase_cap_and_allows_subdomains() -> None:
     terms = _make_terms(per_purchase_cap=Cents(1500), budget=Cents(3000))
     state = _make_state()
 
@@ -196,17 +148,6 @@ def test_authorize_without_confirm_under_skips_ceiling_checks() -> None:
     assert isinstance(over_cap, Denied)
     assert over_cap.code == "over_per_purchase_cap"
 
-    non_positive = authorize(
-        terms,
-        state,
-        shop=LAZADA_SHOP,
-        total=Cents(0),
-        balance=Cents(3000),
-        now=NOW,
-    )
-    assert isinstance(non_positive, Denied)
-    assert non_positive.code == "invalid_amount"
-
 
 def test_authorize_denies_insufficient_balance() -> None:
     decision = authorize(
@@ -214,7 +155,6 @@ def test_authorize_denies_insufficient_balance() -> None:
         _make_state(),
         shop=LAZADA_SHOP,
         total=Cents(1230),
-        confirm_under=Cents(1500),
         balance=Cents(1200),
         now=NOW,
     )

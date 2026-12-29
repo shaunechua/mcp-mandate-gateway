@@ -34,7 +34,7 @@ SERVER_INSTRUCTIONS = (
     "for online shopping, plus Lazada SG search and cart helpers. "
     "Use request_card to pay on any allowed shop, including Lazada: it opens a confirmation tab "
     "in the gateway's browser so the human can verify the real checkout total before a card is "
-    "minted. checkout is an older Lazada-only fallback that reads the total from the Lazada page. "
+    "minted. "
     "Before recommending Lazada items, call product_details on each one and tell the human the "
     "price plus shipping. If add_to_cart returns 'below_minimum', tell the human the minimum before "
     "requesting a card. "
@@ -141,11 +141,6 @@ def create_server(
         return await gateway.add_to_cart(ref, qty=qty)
 
     @server.tool()
-    def clear_cart() -> dict[str, Any]:
-        """Forget the items this session added to the Lazada cart so checkout stops expecting them. Leaves the real Lazada cart unchanged."""
-        return gateway.clear_cart()
-
-    @server.tool()
     async def request_card(shop: str, amount_sgd: float) -> dict[str, Any]:
         """Request a one-time payment card for any allowed shop, including Lazada. Accepts a shop hostname or http(s) URL and the expected SGD total. Opens a confirmation tab in the human's browser to confirm the real checkout total before minting a card; if status is 'awaiting_confirmation', call again with the same arguments."""
         parsed_shop = parse_shop_host(shop)
@@ -155,16 +150,8 @@ def create_server(
         return await gateway.request_card(parsed_shop, amount)
 
     @server.tool()
-    async def checkout(confirm_under_sgd: float) -> dict[str, Any]:
-        """Older Lazada-only fallback: open Lazada checkout, read the grand total from the page, and mint a one-time card only if it is strictly below confirm_under_sgd. Prefer request_card for paying on any shop, including Lazada."""
-        confirm_under = sgd_to_cents(confirm_under_sgd)
-        if int(confirm_under) <= 0:
-            raise ValueError("confirm_under_sgd must be positive")
-        return await gateway.checkout(confirm_under)
-
-    @server.tool()
     def status() -> dict[str, Any]:
-        """Return active mandate status, remaining disposable wallet balance, cart summary, and audit integrity."""
+        """Return active mandate status, remaining disposable wallet balance, and audit integrity."""
         return gateway.status()
 
     return server

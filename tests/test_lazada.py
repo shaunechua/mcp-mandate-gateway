@@ -1,4 +1,4 @@
-"""Behavioral tests for Lazada SG search payload and checkout total parsing."""
+"""Behavioral tests for Lazada SG search, product details, and cart addition."""
 
 from __future__ import annotations
 
@@ -15,8 +15,6 @@ from playwright.async_api import Error as PlaywrightError
 from mandate_gateway.domain import (
     Added,
     Cents,
-    CheckoutBlocked,
-    CheckoutOpened,
     HumanActionRequired,
     MerchantId,
     ProductDetails,
@@ -28,7 +26,6 @@ from mandate_gateway.domain import (
 from mandate_gateway.merchants import _interact
 from mandate_gateway.merchants.lazada import (
     LazadaMerchant,
-    parse_checkout_total_candidates,
     parse_search,
 )
 
@@ -203,14 +200,6 @@ def test_parse_search_extracts_typed_product_metadata_and_drops_unknown_values()
     assert fourth.has_variants is False
 
 
-def test_parse_checkout_total_candidates_fails_closed_when_absent_or_ambiguous() -> None:
-    assert parse_checkout_total_candidates(["S$ 12.30", "$12.30"]) == Cents(1230)
-    assert parse_checkout_total_candidates(["Total: S$1.67"]) == Cents(167)
-    assert parse_checkout_total_candidates(["S$12.30", "S$14.80"]) is None
-    assert parse_checkout_total_candidates(["no price here"]) is None
-    assert parse_checkout_total_candidates([]) is None
-
-
 class _FakeLocator:
     def __init__(
         self, visible: bool = False, on_click: Any = None, rows: list[dict[str, Any]] | None = None
@@ -318,113 +307,6 @@ class _FakeAddToCartPage:
         if selector == ".cart-item" and "cart.lazada.sg" in self.url:
             return _FakeLocator(visible=True, rows=self._cart_rows)
         return _FakeLocator(visible=False)
-
-
-class _FakeText:
-    def __init__(self, texts: list[str]) -> None:
-        self._texts = texts
-
-    @property
-    def first(self) -> _FakeText:
-        return self
-
-    async def count(self) -> int:
-        return len(self._texts)
-
-    def nth(self, idx: int) -> _FakeText:
-        return _FakeText([self._texts[idx]])
-
-    async def is_visible(self) -> bool:
-        return bool(self._texts)
-
-    async def inner_text(self, **_kwargs: Any) -> str:
-        return self._texts[0]
-
-
-class _FakeCartRow:
-    """One cart row; answers both its checkbox and its product-link queries."""
-
-    def __init__(self, href: str, price_cents: int, *, checked: bool) -> None:
-        self.href = href
-        self.price_cents = price_cents
-        self.checked = checked
-        self.blocked_by_captcha: Any = None
-
-    @property
-    def first(self) -> _FakeCartRow:
-        return self
-
-    def locator(self, _selector: str) -> _FakeCartRow:
-        return self
-
-    async def count(self) -> int:
-        return 1
-
-    async def is_checked(self) -> bool:
-        return self.checked
-
-    async def click(self) -> None:
-        if self.blocked_by_captcha is not None:
-            self.blocked_by_captcha()
-            return
-        self.checked = not self.checked
-
-    async def evaluate_all(self, _script: str) -> list[str]:
-        return [self.href]
-
-
-class _FakeCartRows:
-    def __init__(self, rows: list[_FakeCartRow]) -> None:
-        self._rows = rows
-
-    async def count(self) -> int:
-        return len(self._rows)
-
-    def nth(self, idx: int) -> _FakeCartRow:
-        return self._rows[idx]
-
-
-class _FakeCartPage:
-    """Lazada cart whose order total, like the real one, sums only the checked rows."""
-
-    def __init__(
-        self,
-        body_text: str,
-        rows: list[_FakeCartRow],
-        *,
-        captcha_on_toggle: bool = False,
-    ) -> None:
-        self.url = "https://www.lazada.sg/"
-        self._body_text = body_text
-        self._rows = rows
-        self._total: str | None = None
-        self._captcha_shown = False
-        if captcha_on_toggle:
-            for row in rows:
-                row.blocked_by_captcha = self._show_captcha
-
-    def _show_captcha(self) -> None:
-        self._captcha_shown = True
-
-    async def goto(self, url: str, **_kwargs: Any) -> None:
-        self.url = url
-
-    def _proceed(self) -> None:
-        cents = sum(row.price_cents for row in self._rows if row.checked)
-        self._total = f"S${cents / 100:.2f}"
-
-    def locator(self, selector: str) -> Any:
-        if selector == "body":
-            return _FakeText([self._body_text])
-        if selector == ".cart-item":
-            return _FakeCartRows(self._rows)
-        if selector == 'button:has-text("PROCEED TO CHECKOUT")':
-            return _FakeLocator(visible=True, on_click=self._proceed)
-        if selector == ".checkout-order-total-fee" and self._total is not None:
-            return _FakeText([self._total])
-        if selector == 'iframe[src*="punish"]' and self._captcha_shown:
-            return _FakeLocator(visible=True)
-        return _FakeText([])
 
 
 def test_search_does_not_trip_captcha_when_product_name_contains_punish() -> None:
@@ -630,61 +512,6 @@ def test_details_returns_delivery_fees_and_quantity_limits(
     assert result == ProductDetails(ref=PEANUTS, shipping=expected, min_qty=1, max_qty=50)
 
 
-NUTS = ProductRef(MerchantId.LAZADA, "13819554517", "124824914897")
-
-
-def test_open_checkout_selects_only_agent_added_rows_from_lazada_cart_links() -> None:
-    page = _FakeCartPage(
-        "Cart (2)",
-        [
-            _FakeCartRow(
-                "https://www.lazada.sg//products/i13819554517-s124824914897.html?urlFlag=true",
-                690,
-                checked=False,
-            ),
-            _FakeCartRow(
-                "https://www.lazada.sg//products/i22222222-s33333333.html?urlFlag=true",
-                1250,
-                checked=True,
-            ),
-        ],
-    )
-    result = asyncio.run(LazadaMerchant().open_checkout(page, [(NUTS, 1)]))
-    assert result == CheckoutOpened(total=Cents(690))
-
-    unidentified = _FakeCartPage(
-        "Cart (1)",
-        [_FakeCartRow("https://www.lazada.sg/shop/nut-store/", 690, checked=True)],
-    )
-    blocked = asyncio.run(LazadaMerchant().open_checkout(unidentified, [(NUTS, 1)]))
-    assert isinstance(blocked, CheckoutBlocked)
-    assert blocked.reason == "unexpected_cart_items"
-
-
-def test_open_checkout_asks_for_human_when_cart_toggle_triggers_captcha() -> None:
-    page = _FakeCartPage(
-        "Cart (1)",
-        [
-            _FakeCartRow(
-                "https://www.lazada.sg//products/i13819554517-s124824914897.html?urlFlag=true",
-                215,
-                checked=False,
-            )
-        ],
-        captcha_on_toggle=True,
-    )
-    result = asyncio.run(LazadaMerchant().open_checkout(page, [(NUTS, 1)]))
-    assert isinstance(result, HumanActionRequired)
-    assert result.reason == "captcha"
-
-
-def test_open_checkout_reports_empty_cart_when_lazada_cart_is_empty() -> None:
-    page = _FakeCartPage("Cart\nYour cart is empty\nContinue Shopping", [])
-    result = asyncio.run(LazadaMerchant().open_checkout(page, [(NUTS, 1)]))
-    assert isinstance(result, CheckoutBlocked)
-    assert result.reason == "empty_cart"
-
-
 class _FlakyQuantityPage(_FakeAddToCartPage):
     """Product page whose quantity control stops responding after it has been used."""
 
@@ -730,31 +557,6 @@ def test_add_to_cart_stops_when_a_used_quantity_control_fails(broken_selector: s
 
     assert page.fallback_clicks == 0
     assert page.clicked is False
-
-
-class _UnreadableText(_FakeText):
-    def nth(self, idx: int) -> _UnreadableText:
-        return self
-
-    async def inner_text(self, **_kwargs: Any) -> str:
-        raise PlaywrightError("element detached")
-
-
-class _PartlyUnreadableTotalPage(_FakeCartPage):
-    def locator(self, selector: str) -> Any:
-        if selector == ".order-summary .total-amount" and self._total is not None:
-            return _UnreadableText(["S$9.90"])
-        return super().locator(selector)
-
-
-def test_open_checkout_blocks_when_a_visible_total_cannot_be_read() -> None:
-    href = "https://www.lazada.sg//products/i13819554517-s124824914897.html"
-    page = _PartlyUnreadableTotalPage("Cart (1)", [_FakeCartRow(href, 690, checked=True)])
-
-    result = asyncio.run(LazadaMerchant().open_checkout(page, [(NUTS, 1)]))
-
-    assert isinstance(result, CheckoutBlocked)
-    assert result.reason == "unreadable_total"
 
 
 @pytest.mark.parametrize("failing", ["deliveryOptions"])

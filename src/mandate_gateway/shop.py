@@ -17,8 +17,6 @@ from mandate_gateway.domain import (
     DEFAULT_GATEWAY_MODE,
     Added,
     Cents,
-    CheckoutBlocked,
-    CheckoutOpened,
     GatewayMode,
     HumanActionRequired,
     MerchantId,
@@ -26,7 +24,6 @@ from mandate_gateway.domain import (
     QuantityNotAllowed,
     ShopHost,
     format_sgd,
-    is_same_or_subdomain,
     sgd_to_cents,
 )
 from mandate_gateway.fuji import ChainClient, FujiError
@@ -86,8 +83,7 @@ class Shop:
         self._clock = clock or (lambda: int(time.time()))
         self._confirm_poll_s = confirm_poll_s
         self._audit = AuditLog.in_state_dir(state_dir)
-        self._added_items: dict[MerchantId, dict[ProductRef, int]] = {}
-        self._checkout_lock = asyncio.Lock()
+        self._issuance_lock = asyncio.Lock()
         # Each merchant has one browser tab. A second navigation aborts the first, and a read
         # could return another product's page.
         self._tab_locks = {merchant: asyncio.Lock() for merchant in self._merchants}
@@ -191,8 +187,6 @@ class Shop:
                 cart_qty=cart_qty,
                 unmet_min_qty=unmet_min_qty,
             ):
-                cart = self._added_items.setdefault(added_ref.merchant, {})
-                cart[added_ref] = cart.get(added_ref, 0) + added_qty
                 self._audit.append(
                     "added_to_cart",
                     merchant=added_ref.merchant.value,
@@ -254,19 +248,6 @@ class Shop:
                 }
             case HumanActionRequired():
                 return _human_action_response(result)
-
-    def clear_cart(self, *, merchant: MerchantId = MerchantId.LAZADA) -> dict[str, Any]:
-        removed = self._added_items.pop(merchant, {})
-        self._audit.append(
-            "cart_cleared",
-            merchant=merchant.value,
-            product_refs=[ref.encode() for ref in removed],
-        )
-        return {
-            "status": "cleared",
-            "merchant": merchant.value,
-            "removed": [{"product_ref": ref.encode(), "qty": qty} for ref, qty in removed.items()],
-        }
 
     def _reconcile_unsettled_payments(self, agent_wallet: str, now: int) -> dict[str, Any] | None:
         entries = self._audit.read_entries()
@@ -463,30 +444,17 @@ class Shop:
         self,
         *,
         expected_wallet: str,
-        target: MerchantId | ShopHost,
+        shop: ShopHost,
         total: Cents,
         requested: Cents,
     ) -> tuple[IssuedCard, Cents] | dict[str, Any]:
         now = self._clock()
-        if isinstance(target, MerchantId):
-            shop = target.shop
-            merchant_label = target.value
-            confirm_under: Cents | None = requested
-            deny_event = "checkout_denied"
-            approve_event = "checkout_approved"
-            audit_fields = {"total_cents": int(total), "confirm_under_cents": int(requested)}
-        else:
-            shop = target
-            merchant_label = target
-            confirm_under = None
-            deny_event = "card_request_denied"
-            approve_event = "card_request_confirmed"
-            audit_fields = {"requested_cents": int(requested), "confirmed_cents": int(total)}
+        audit_fields = {"requested_cents": int(requested), "confirmed_cents": int(total)}
 
         gate = self._load_usable_mandate(
             now=now,
-            merchant=merchant_label,
-            deny_event=deny_event,
+            merchant=shop,
+            deny_event="card_request_denied",
             expected_wallet=expected_wallet,
         )
         if isinstance(gate, dict):
@@ -498,15 +466,14 @@ class Shop:
             gate.state,
             shop=shop,
             total=total,
-            confirm_under=confirm_under,
             balance=balance,
             now=now,
         )
         match decision:
             case Denied(code=code, message=message):
                 self._audit.append(
-                    deny_event,
-                    merchant=merchant_label,
+                    "card_request_denied",
+                    merchant=shop,
                     agent_wallet=gate.terms.agent_wallet,
                     code=code,
                     **audit_fields,
@@ -522,8 +489,8 @@ class Shop:
                 pass
 
         self._audit.append(
-            approve_event,
-            merchant=merchant_label,
+            "card_request_confirmed",
+            merchant=shop,
             agent_wallet=gate.terms.agent_wallet,
             **audit_fields,
             card_amount_cents=int(card_amount),
@@ -531,7 +498,7 @@ class Shop:
 
         issued_or_error = await self._issue_and_show_card(
             record=gate,
-            merchant_label=merchant_label,
+            merchant_label=shop,
             total=total,
             card_amount=card_amount,
         )
@@ -656,22 +623,16 @@ class Shop:
                 "message": f"Confirmed amount {raw_answer!r} is not a valid SGD amount.",
             }
 
-        async with self._checkout_lock:
+        async with self._issuance_lock:
             outcome = await self._authorize_and_issue(
                 expected_wallet=record.terms.agent_wallet,
-                target=shop,
+                shop=shop,
                 total=confirmed,
                 requested=amount,
             )
             if isinstance(outcome, dict):
                 return {**outcome, "shop": shop}
             issued, card_amount = outcome
-
-            self._added_items = {
-                merchant: items
-                for merchant, items in self._added_items.items()
-                if not is_same_or_subdomain(shop, merchant.shop)
-            }
 
             return {
                 "status": "ready_for_human_review",
@@ -682,71 +643,6 @@ class Shop:
                 "message": (
                     f"The one-time card for {shop} is shown in a browser tab. "
                     "Type the card details into the shop's checkout and place the order manually."
-                ),
-            }
-
-    async def checkout(
-        self,
-        confirm_under: Cents,
-        *,
-        merchant: MerchantId = MerchantId.LAZADA,
-    ) -> dict[str, Any]:
-        async with self._checkout_lock:
-            now = self._clock()
-            gate = self._load_usable_mandate(
-                now=now,
-                merchant=merchant.value,
-                deny_event="checkout_denied",
-            )
-            if isinstance(gate, dict):
-                return gate
-            record = gate
-
-            async with self._tab_locks[merchant]:
-                # Read after waiting, so an add that was still running is included.
-                expected_items = list(self._added_items.get(merchant, {}).items())
-                page = await self._browser.page_for(merchant)
-                checkout_result = await self._merchants[merchant].open_checkout(page, expected_items)
-
-            match checkout_result:
-                case HumanActionRequired():
-                    return _human_action_response(checkout_result)
-                case CheckoutBlocked(reason=reason, detail=detail):
-                    self._audit.append(
-                        "checkout_blocked",
-                        merchant=merchant.value,
-                        reason=reason,
-                        detail=detail,
-                    )
-                    return {
-                        "status": "blocked",
-                        "reason": reason,
-                        "detail": detail,
-                    }
-                case CheckoutOpened(total=total):
-                    pass
-
-            outcome = await self._authorize_and_issue(
-                expected_wallet=record.terms.agent_wallet,
-                target=merchant,
-                total=total,
-                requested=confirm_under,
-            )
-            if isinstance(outcome, dict):
-                return outcome
-            issued, card_amount = outcome
-
-            self._added_items.pop(merchant, None)
-
-            return {
-                "status": "ready_for_human_review",
-                "merchant": merchant.value,
-                "total_sgd": format_sgd(total),
-                "card_amount_sgd": format_sgd(card_amount),
-                "settlement_tx": issued.settlement_tx,
-                "message": (
-                    "Checkout is open and the one-time card is shown in a browser tab. "
-                    "Review the order and complete payment manually."
                 ),
             }
 
@@ -761,13 +657,6 @@ class Shop:
             "mode": self._mode,
             "treasury": self._treasury_address,
             "mandate": mandate_info,
-            "session_cart": {
-                merchant.value: [
-                    {"product_ref": ref.encode(), "qty": qty} for ref, qty in items.items()
-                ]
-                for merchant, items in self._added_items.items()
-                if items
-            },
             "audit": self._audit.verify().summary(),
         }
 

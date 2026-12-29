@@ -89,7 +89,6 @@ def test_revoked_mandate_is_reported_revoked_not_tampered(tmp_path: Path) -> Non
         latest.state,
         shop=MerchantId.LAZADA.shop,
         total=Cents(800),
-        confirm_under=Cents(1000),
         balance=Cents(2000),
         now=NOW + 60,
     )

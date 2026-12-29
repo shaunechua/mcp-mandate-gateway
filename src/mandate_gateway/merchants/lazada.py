@@ -1,4 +1,4 @@
-"""Lazada SG merchant adapter for search, cart addition, and checkout review."""
+"""Lazada SG merchant adapter for search, product details, and cart addition."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ import json
 import logging
 import math
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from decimal import Decimal, InvalidOperation
 from typing import Any
 from urllib.parse import parse_qsl, urlsplit
@@ -21,9 +21,6 @@ from mandate_gateway.domain import (
     Added,
     AddResult,
     Cents,
-    CheckoutBlocked,
-    CheckoutOpened,
-    CheckoutResult,
     HumanActionRequired,
     MerchantId,
     Product,
@@ -49,14 +46,12 @@ logger = logging.getLogger(__name__)
 
 _DIGITS_RE = re.compile(r"^[0-9]+\Z")
 _PRICE_NUMBER_RE = re.compile(r"^(?:S\$|SGD|\$)?\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)\Z", re.IGNORECASE)
-_INLINE_PRICE_RE = re.compile(r"(?:S\$|SGD|\$)\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)", re.IGNORECASE)
 _SOLD_COUNT_RE = re.compile(
     r"^\s*([0-9][0-9,]*(?:\.[0-9]+)?)\s*([KkMm])?\+?\s+sold\s*\Z", re.IGNORECASE
 )
 _DISCOUNT_PCT_RE = re.compile(r"^\s*-?\s*([0-9]{1,2})\s*%(?:\s*off)?\s*\Z", re.IGNORECASE)
 _PDP_LINK_IDS_RE = re.compile(r"[-/]i([0-9]+)(?:-s([0-9]+))?\.html", re.IGNORECASE)
 _CART_MIN_QTY_RE = re.compile(r"minimum purchase quantity for this item is ([0-9]+)", re.IGNORECASE)
-_EMPTY_CART_MARKERS = ("You haven't added anything here", "Your cart is empty")
 
 _URL_SUBSTRING_CAPTCHA_MARKERS = (
     "x5sec",
@@ -130,28 +125,6 @@ _CART_ROWS_JS = """rows => rows.map(row => ({
     text: row.innerText,
 }))"""
 
-# Selectors below require a logged-in Lazada SG session and remain unverified
-# until the operator login rehearsal in criterion 5.
-_UNVERIFIED_CART_ITEM_SELECTORS = (
-    ".cart-item",
-    '[class*="cart-item-left"]',
-    '[data-spm*="cart_item"]',
-)
-
-_UNVERIFIED_CHECKOUT_BUTTON_SELECTORS = (
-    'button:has-text("PROCEED TO CHECKOUT")',
-    'button:has-text("Proceed to Checkout")',
-    ".checkout-order-total-button",
-)
-
-_UNVERIFIED_ORDER_TOTAL_SELECTORS = (
-    ".checkout-order-total-fee",
-    '[data-spm*="order_total"] .checkout-order-total-fee',
-    '[class*="checkout-order-total"] [class*="fee"]',
-    ".order-summary .total-amount",
-    '[class*="summary-section"] [class*="total-price"]',
-)
-
 
 def parse_sgd_price(raw: Any) -> Cents | None:
     if raw is None or isinstance(raw, bool):
@@ -173,25 +146,6 @@ def parse_sgd_price(raw: Any) -> Cents | None:
     if scaled != int(scaled):
         return None
     return Cents(int(scaled))
-
-
-def parse_checkout_total_candidates(texts: Sequence[str]) -> Cents | None:
-    found: set[Cents] = set()
-    for raw in texts:
-        text = raw.strip()
-        if not text:
-            continue
-        direct = parse_sgd_price(text)
-        if direct is not None:
-            found.add(direct)
-            continue
-        for match in _INLINE_PRICE_RE.finditer(text):
-            parsed = parse_sgd_price(match.group(1))
-            if parsed is not None:
-                found.add(parsed)
-    if len(found) != 1:
-        return None
-    return next(iter(found))
 
 
 def _parse_rating(raw: Any) -> float | None:
@@ -683,155 +637,3 @@ class LazadaMerchant:
             cart_qty=cart_qty,
             unmet_min_qty=unmet_min_qty,
         )
-
-    async def open_checkout(
-        self,
-        page: Page,
-        expected: Sequence[tuple[ProductRef, int]],
-    ) -> CheckoutResult:
-        if not expected:
-            return CheckoutBlocked(
-                reason="empty_cart",
-                detail="No items have been added by the agent in this session.",
-            )
-
-        await page.goto(LAZADA_CART_URL, wait_until="domcontentloaded", timeout=30_000)
-        await think()
-
-        if (action := await _human_action(page, "checkout")) is not None:
-            return action
-
-        body_preview = (await page.locator("body").inner_text(timeout=5_000))[:1000]
-        if any(marker in body_preview for marker in _EMPTY_CART_MARKERS):
-            if "Sign in" in body_preview or "Login" in body_preview:
-                return _login_action("checkout")
-            return CheckoutBlocked(
-                reason="empty_cart",
-                detail="Lazada cart is empty.",
-            )
-
-        selection_result = await self._select_only_expected_cart_items(page, expected)
-        if selection_result is not None:
-            return selection_result
-
-        await think(0.5, 1.5)
-        proceeded = await click_first_visible(
-            page,
-            _UNVERIFIED_CHECKOUT_BUTTON_SELECTORS,
-            timeout_ms=8_000,
-        )
-        if not proceeded:
-            return CheckoutBlocked(
-                reason="unreadable_total",
-                detail="Could not locate the Proceed to Checkout button on Lazada cart.",
-            )
-
-        await think(2.0, 4.0)
-
-        if (action := await _human_action(page, "checkout")) is not None:
-            return action
-
-        total = await self._read_checkout_total(page)
-        if total is None:
-            return CheckoutBlocked(
-                reason="unreadable_total",
-                detail="Could not read a unique grand total from Lazada order summary.",
-            )
-
-        return CheckoutOpened(total=total)
-
-    async def _select_only_expected_cart_items(
-        self,
-        page: Page,
-        expected: Sequence[tuple[ProductRef, int]],
-    ) -> CheckoutBlocked | HumanActionRequired | None:
-        expected_ids = {ref.item_id for ref, _ in expected}
-
-        row_selector: str | None = None
-        for candidate in _UNVERIFIED_CART_ITEM_SELECTORS:
-            if await page.locator(candidate).count() > 0:
-                row_selector = candidate
-                break
-
-        if row_selector is None:
-            return CheckoutBlocked(
-                reason="unexpected_cart_items",
-                detail="Could not inspect Lazada cart item rows to verify agent-added items.",
-            )
-
-        rows = page.locator(row_selector)
-        row_count = await rows.count()
-        if row_count == 0:
-            return CheckoutBlocked(
-                reason="empty_cart",
-                detail="No cart items found on Lazada cart page.",
-            )
-
-        matched_expected: set[str] = set()
-        for idx in range(row_count):
-            row = rows.nth(idx)
-            checkbox = row.locator('input[type="checkbox"]').first
-            if await checkbox.count() == 0:
-                return CheckoutBlocked(
-                    reason="unexpected_cart_items",
-                    detail="Cart row is missing a selectable checkbox; refusing to check out blindly.",
-                )
-
-            links = await row.locator("a[href]").evaluate_all(
-                "els => els.map(e => e.getAttribute('href') || '')"
-            )
-            row_item_id: str | None = None
-            for href in links:
-                match = _PDP_LINK_IDS_RE.search(href)
-                if match is not None:
-                    row_item_id = match.group(1)
-                    break
-
-            if row_item_id is None:
-                return CheckoutBlocked(
-                    reason="unexpected_cart_items",
-                    detail="Unable to identify a cart item's product ID; refusing to check out.",
-                )
-
-            should_check = row_item_id in expected_ids
-            if should_check:
-                matched_expected.add(row_item_id)
-
-            is_checked = await checkbox.is_checked()
-            if should_check != is_checked:
-                await checkbox.click()
-                await think(0.3, 0.9)
-
-            if await checkbox.is_checked() != should_check:
-                if (action := await _human_action(page, "checkout")) is not None:
-                    return action
-                return CheckoutBlocked(
-                    reason="unexpected_cart_items",
-                    detail="Failed to isolate only agent-added items in the Lazada cart.",
-                )
-
-        missing = expected_ids - matched_expected
-        if missing:
-            return CheckoutBlocked(
-                reason="unexpected_cart_items",
-                detail=f"Expected agent-added item(s) missing from cart: {', '.join(sorted(missing))}",
-            )
-
-        return None
-
-    async def _read_checkout_total(self, page: Page) -> Cents | None:
-        candidate_texts: list[str] = []
-        for selector in _UNVERIFIED_ORDER_TOTAL_SELECTORS:
-            locator = page.locator(selector)
-            count = await locator.count()
-            for idx in range(count):
-                item = locator.nth(idx)
-                try:
-                    if await item.is_visible():
-                        text = (await item.inner_text()).strip()
-                        if text:
-                            candidate_texts.append(text)
-                except PlaywrightError:
-                    # The unread text could be a second, conflicting total.
-                    return None
-        return parse_checkout_total_candidates(candidate_texts)

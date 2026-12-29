@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
 from typing import Protocol
 
 from playwright.async_api import Page
@@ -10,7 +9,6 @@ from playwright.async_api import Page
 from mandate_gateway.domain import (
     AddResult,
     Cents,
-    CheckoutResult,
     HumanActionRequired,
     MerchantId,
     Product,
@@ -42,12 +40,6 @@ class Merchant(Protocol):
         ref: ProductRef,
         qty: int,
     ) -> AddResult: ...
-
-    async def open_checkout(
-        self,
-        page: Page,
-        expected: Sequence[tuple[ProductRef, int]],
-    ) -> CheckoutResult: ...
 
 
 MERCHANTS: dict[MerchantId, Merchant] = {

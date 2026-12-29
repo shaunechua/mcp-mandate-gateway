@@ -1,11 +1,11 @@
-"""Behavioral tests for Shop checkout orchestration and MCP server startup guards."""
+"""Behavioral tests for Shop orchestration and MCP server startup guards."""
 
 from __future__ import annotations
 
 import asyncio
 import json
 import time
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
 
@@ -15,12 +15,9 @@ from eth_account import Account
 from mandate_gateway.audit import AuditLog, AuditValid
 from mandate_gateway.confirm_page import render_confirm_page
 from mandate_gateway.domain import (
-    ANY_SHOP,
     Added,
     AddResult,
     Cents,
-    CheckoutOpened,
-    CheckoutResult,
     MerchantId,
     Product,
     ProductDetails,
@@ -30,7 +27,6 @@ from mandate_gateway.domain import (
 )
 from mandate_gateway.fuji import MockChain
 from mandate_gateway.mandate import create_mandate, mark_mandate_revoked
-from mandate_gateway.merchants.lazada import LazadaMerchant
 from mandate_gateway.server import create_server, validate_serve_environment
 from mandate_gateway.shop import Shop
 from mandate_gateway.straitsx import CardIssueUnknown, IssuedCard, MockCardIssuer
@@ -86,17 +82,14 @@ class FakeMerchant:
 
     def __init__(
         self,
-        checkout_result: CheckoutResult,
         *,
         add_confirmed: bool = True,
         add_result: AddResult | None = None,
         search_results: list[Product] | None = None,
     ) -> None:
-        self.checkout_result = checkout_result
         self.add_confirmed = add_confirmed
         self.add_result = add_result
         self.search_results = search_results or []
-        self.expected_seen: list[list[tuple[ProductRef, int]]] = []
 
     async def search(
         self,
@@ -106,18 +99,13 @@ class FakeMerchant:
     ) -> list[Product]:
         return list(self.search_results)
 
+    async def details(self, page: Any, ref: ProductRef) -> ProductDetails:
+        return ProductDetails(ref=ref, shipping=(), min_qty=None, max_qty=None)
+
     async def add_to_cart(self, page: Any, ref: ProductRef, qty: int) -> AddResult:
         if self.add_result is not None:
             return self.add_result
         return Added(ref=ref, qty=qty, confirmed=self.add_confirmed)
-
-    async def open_checkout(
-        self,
-        page: Any,
-        expected: Sequence[tuple[ProductRef, int]],
-    ) -> CheckoutResult:
-        self.expected_seen.append(list(expected))
-        return self.checkout_result
 
 
 class CountingMockIssuer(MockCardIssuer):
@@ -176,91 +164,16 @@ def _setup_mandate(
     return treasury.address, record.terms.agent_wallet
 
 
-def test_shop_checkout_approved_issues_one_card_shows_audits_and_hides_secrets(
+def test_request_card_blocks_on_unreconciled_payment_and_clears_after_expiry(
     tmp_path: Path,
 ) -> None:
     treasury_addr, _ = _setup_mandate(tmp_path)
-    browser = FakeBrowser()
+
+    async def approve(_html: str, _timeout: float) -> str:
+        return "8.00"
+
+    browser = FakeBrowser(approve)
     chain = FakeChain(balance=Cents(2000))
-    issuer = CountingMockIssuer()
-    merchant = FakeMerchant(CheckoutOpened(total=Cents(1230)))
-    shop = Shop(
-        state_dir=tmp_path,
-        treasury_address=treasury_addr,
-        browser=browser,
-        chain=chain,
-        issuer=issuer,
-        merchants={MerchantId.LAZADA: merchant},
-        clock=lambda: NOW,
-    )
-
-    ref = ProductRef(MerchantId.LAZADA, "301150804", "527232410")
-    added = asyncio.run(shop.add_to_cart(ref, qty=2))
-    assert added["status"] == "added"
-    assert added["confirmed"] is True
-    assert "note" not in added
-
-    result = asyncio.run(shop.checkout(Cents(1500)))
-    assert result["status"] == "ready_for_human_review"
-    assert result["merchant"] == "lazada"
-    assert result["total_sgd"] == "12.30"
-    assert result["card_amount_sgd"] == "13.00"
-    assert result["settlement_tx"] == "0x" + "0" * 64
-
-    assert len(issuer.issued_cards) == 1
-    issued = issuer.issued_cards[0]
-    assert len(browser.shown_cards) == 1
-
-    serialized_result = json.dumps(result)
-    assert "card_html" not in result
-    assert "card_opaque_id" not in result
-    assert issued.card_opaque_id not in serialized_result
-    assert "DEMO MOCK CARD" not in serialized_result
-
-    audit = AuditLog(tmp_path / "audit.jsonl")
-    assert isinstance(audit.verify(), AuditValid)
-    kinds = [entry.kind for entry in audit.read_entries()]
-    assert kinds == [
-        "added_to_cart",
-        "checkout_approved",
-        "payment_signed",
-        "card_issued",
-    ]
-    card_entry = audit.read_entries()[-1]
-    assert card_entry.data["card_opaque_id"] == issued.card_opaque_id
-    assert "card_html" not in card_entry.data
-
-
-def test_shop_checkout_denied_issues_nothing(tmp_path: Path) -> None:
-    treasury_addr, _ = _setup_mandate(tmp_path)
-    browser = FakeBrowser()
-    chain = FakeChain(balance=Cents(2000))
-    issuer = CountingMockIssuer()
-    merchant = FakeMerchant(CheckoutOpened(total=Cents(1600)))
-    shop = Shop(
-        state_dir=tmp_path,
-        treasury_address=treasury_addr,
-        browser=browser,
-        chain=chain,
-        issuer=issuer,
-        merchants={MerchantId.LAZADA: merchant},
-        clock=lambda: NOW,
-    )
-
-    result = asyncio.run(shop.checkout(Cents(1500)))
-    assert result["status"] == "denied"
-    assert result["code"] == "over_ceiling"
-    assert issuer.issued_cards == []
-    assert browser.shown_cards == []
-
-
-def test_shop_checkout_blocks_on_unreconciled_payment_and_clears_after_expiry(
-    tmp_path: Path,
-) -> None:
-    treasury_addr, _ = _setup_mandate(tmp_path)
-    browser = FakeBrowser()
-    chain = FakeChain(balance=Cents(2000))
-    merchant = FakeMerchant(CheckoutOpened(total=Cents(800)))
 
     current_time = NOW
     unknown_shop = Shop(
@@ -269,10 +182,9 @@ def test_shop_checkout_blocks_on_unreconciled_payment_and_clears_after_expiry(
         browser=browser,
         chain=chain,
         issuer=UnknownOutcomeIssuer(),
-        merchants={MerchantId.LAZADA: merchant},
         clock=lambda: current_time,
     )
-    first = asyncio.run(unknown_shop.checkout(Cents(1000)))
+    first = asyncio.run(unknown_shop.request_card(ShopHost("lazada.sg"), Cents(800)))
     assert first["status"] == "error"
     assert first["code"] == "payment_unknown"
     nonce = first["nonce"]
@@ -284,28 +196,27 @@ def test_shop_checkout_blocks_on_unreconciled_payment_and_clears_after_expiry(
         browser=browser,
         chain=chain,
         issuer=retry_issuer,
-        merchants={MerchantId.LAZADA: merchant},
         clock=lambda: current_time,
     )
-    blocked_pending = asyncio.run(retry_shop.checkout(Cents(1000)))
+    blocked_pending = asyncio.run(retry_shop.request_card(ShopHost("lazada.sg"), Cents(800)))
     assert blocked_pending["status"] == "blocked"
     assert blocked_pending["reason"] == "unreconciled_payment_pending"
     assert retry_issuer.issued_cards == []
 
     chain.used_nonces.add(nonce)
-    blocked_used = asyncio.run(retry_shop.checkout(Cents(1000)))
+    blocked_used = asyncio.run(retry_shop.request_card(ShopHost("lazada.sg"), Cents(800)))
     assert blocked_used["status"] == "blocked"
     assert blocked_used["reason"] == "unreconciled_payment_used"
     assert retry_issuer.issued_cards == []
 
     chain.used_nonces.remove(nonce)
     current_time = NOW + 301
-    recovered = asyncio.run(retry_shop.checkout(Cents(1000)))
+    recovered = asyncio.run(retry_shop.request_card(ShopHost("lazada.sg"), Cents(800)))
     assert recovered["status"] == "ready_for_human_review"
     assert len(retry_issuer.issued_cards) == 1
 
 
-def test_mock_mode_checkout_tracks_budget_and_denies_third_card(tmp_path: Path) -> None:
+def test_mock_mode_request_card_tracks_budget_and_denies_third_card(tmp_path: Path) -> None:
     treasury = Account.create()
     record, _ = create_mandate(
         tmp_path,
@@ -315,17 +226,19 @@ def test_mock_mode_checkout_tracks_budget_and_denies_third_card(tmp_path: Path) 
         expires_at=NOW + 3600,
         now=NOW,
     )
-    browser = FakeBrowser()
+
+    async def approve(_html: str, _timeout: float) -> str:
+        return "4.50"
+
+    browser = FakeBrowser(approve)
     chain = MockChain(tmp_path)
     issuer = CountingMockIssuer()
-    merchant = FakeMerchant(CheckoutOpened(total=Cents(450)))
     shop = Shop(
         state_dir=tmp_path,
         treasury_address=treasury.address,
         browser=browser,
         chain=chain,
         issuer=issuer,
-        merchants={MerchantId.LAZADA: merchant},
         mode="mock",
         clock=lambda: NOW,
     )
@@ -335,30 +248,29 @@ def test_mock_mode_checkout_tracks_budget_and_denies_third_card(tmp_path: Path) 
     assert initial_status["mode"] == "mock"
     assert initial_status["mandate"]["remaining_balance_sgd"] == "10.00"
 
-    first = asyncio.run(shop.checkout(Cents(600)))
+    first = asyncio.run(shop.request_card(ShopHost("lazada.sg"), Cents(450)))
     assert first["status"] == "ready_for_human_review"
     assert first["card_amount_sgd"] == "5.00"
     assert shop.status()["mandate"]["remaining_balance_sgd"] == "5.00"
 
-    second = asyncio.run(shop.checkout(Cents(600)))
+    second = asyncio.run(shop.request_card(ShopHost("lazada.sg"), Cents(450)))
     assert second["status"] == "ready_for_human_review"
     assert second["card_amount_sgd"] == "5.00"
     assert shop.status()["mandate"]["remaining_balance_sgd"] == "0.00"
 
-    third = asyncio.run(shop.checkout(Cents(600)))
+    third = asyncio.run(shop.request_card(ShopHost("lazada.sg"), Cents(450)))
     assert third["status"] == "denied"
     assert third["code"] == "insufficient_balance"
     assert len(issuer.issued_cards) == 2
     assert len(browser.shown_cards) == 2
 
 
-def test_shop_add_to_cart_reports_quantity_not_allowed_without_recording_cart_entry(
+def test_shop_add_to_cart_reports_quantity_not_allowed(
     tmp_path: Path,
 ) -> None:
     treasury_addr, _ = _setup_mandate(tmp_path)
     ref = ProductRef(MerchantId.LAZADA, "301150804", "527232410")
     merchant = FakeMerchant(
-        CheckoutOpened(total=Cents(500)),
         add_result=QuantityNotAllowed(ref=ref, requested=1, min_qty=2, max_qty=5),
     )
     shop = Shop(
@@ -380,7 +292,6 @@ def test_shop_add_to_cart_reports_quantity_not_allowed_without_recording_cart_en
         "min_qty": 2,
         "max_qty": 5,
     }
-    assert shop.status()["session_cart"] == {}
 
     audit = AuditLog(tmp_path / "audit.jsonl")
     assert isinstance(audit.verify(), AuditValid)
@@ -409,7 +320,7 @@ def test_shop_add_to_cart_flags_unmet_minimum_and_leftover_quantity(
         browser=FakeBrowser(),
         chain=FakeChain(),
         issuer=CountingMockIssuer(),
-        merchants={MerchantId.LAZADA: FakeMerchant(CheckoutOpened(total=Cents(500)), add_result=added)},
+        merchants={MerchantId.LAZADA: FakeMerchant(add_result=added)},
         clock=lambda: NOW,
     )
 
@@ -444,13 +355,7 @@ def test_parallel_calls_take_turns_on_the_shared_merchant_tab(tmp_path: Path) ->
             await use_tab("add")
             return await super().add_to_cart(page, ref, qty)
 
-        async def open_checkout(
-            self, page: Any, expected: Sequence[tuple[ProductRef, int]]
-        ) -> CheckoutResult:
-            await use_tab("checkout")
-            return await super().open_checkout(page, expected)
-
-    merchant = SharedTabMerchant(CheckoutOpened(total=Cents(800)))
+    merchant = SharedTabMerchant()
     shop = Shop(
         state_dir=tmp_path,
         treasury_address=treasury_addr,
@@ -467,53 +372,12 @@ def test_parallel_calls_take_turns_on_the_shared_merchant_tab(tmp_path: Path) ->
             shop.product_details(ref),
             shop.product_details(ref),
             shop.add_to_cart(ref),
-            shop.checkout(Cents(1000)),
         )
 
     asyncio.run(run())
 
-    names = ["search", "details", "details", "add", "checkout"]
+    names = ["search", "details", "details", "add"]
     assert events == [f"{name} {edge}" for name in names for edge in ("start", "end")]
-    assert merchant.expected_seen == [[(ref, 1)]]
-
-
-class AddOnlyLazada(LazadaMerchant):
-    async def add_to_cart(self, page: Any, ref: ProductRef, qty: int) -> AddResult:
-        return Added(ref=ref, qty=qty, confirmed=True)
-
-
-def test_clear_cart_forgets_agent_added_items_so_checkout_reports_empty_cart(
-    tmp_path: Path,
-) -> None:
-    treasury_addr, _ = _setup_mandate(tmp_path)
-    issuer = CountingMockIssuer()
-    shop = Shop(
-        state_dir=tmp_path,
-        treasury_address=treasury_addr,
-        browser=FakeBrowser(),
-        chain=FakeChain(),
-        issuer=issuer,
-        merchants={MerchantId.LAZADA: AddOnlyLazada()},
-        clock=lambda: NOW,
-    )
-
-    ref = ProductRef(MerchantId.LAZADA, "13819554517", "124824914897")
-    asyncio.run(shop.add_to_cart(ref, qty=1))
-    assert shop.status()["session_cart"] == {
-        "lazada": [{"product_ref": "lazada:13819554517:124824914897", "qty": 1}]
-    }
-
-    cleared = shop.clear_cart()
-    assert cleared["status"] == "cleared"
-    assert shop.status()["session_cart"] == {}
-
-    result = asyncio.run(shop.checkout(Cents(1000)))
-    assert result["status"] == "blocked"
-    assert result["reason"] == "empty_cart"
-    assert issuer.issued_cards == []
-
-    kinds = [entry.kind for entry in AuditLog(tmp_path / "audit.jsonl").read_entries()]
-    assert kinds == ["added_to_cart", "cart_cleared", "checkout_blocked"]
 
 
 def test_serve_environment_guard_and_mcp_tool_registration(tmp_path: Path) -> None:
@@ -557,9 +421,7 @@ def test_serve_environment_guard_and_mcp_tool_registration(tmp_path: Path) -> No
         "search",
         "product_details",
         "add_to_cart",
-        "clear_cart",
         "request_card",
-        "checkout",
         "status",
     }
 
@@ -682,38 +544,6 @@ def test_request_card_approved_with_corrected_amount_issues_sized_card_and_hides
     assert entries[3].data["merchant"] == "lazada.sg"
     assert entries[3].data["card_amount_cents"] == 1300
     assert entries[3].data["total_cents"] == 1230
-
-
-@pytest.mark.parametrize(
-    ("paid_shop", "answer", "cart_kept"),
-    [
-        ("cart.lazada.sg", "8.00", False),
-        ("shopee.sg", "8.00", True),
-        ("lazada.sg", None, True),
-    ],
-)
-def test_request_card_forgets_session_cart_only_for_the_shop_it_paid(
-    tmp_path: Path, paid_shop: str, answer: str | None, cart_kept: bool
-) -> None:
-    treasury_addr, _ = _setup_mandate(tmp_path, merchants=frozenset({ANY_SHOP}))
-
-    async def respond(_html: str, _timeout: float) -> str | None:
-        return answer
-
-    shop = Shop(
-        state_dir=tmp_path,
-        treasury_address=treasury_addr,
-        browser=FakeBrowser(respond),
-        chain=FakeChain(balance=Cents(2000)),
-        issuer=CountingMockIssuer(),
-        merchants={MerchantId.LAZADA: AddOnlyLazada()},
-        clock=lambda: NOW,
-    )
-    asyncio.run(shop.add_to_cart(ProductRef(MerchantId.LAZADA, "13819554517"), qty=1))
-
-    asyncio.run(shop.request_card(ShopHost(paid_shop), Cents(800)))
-
-    assert ("lazada" in shop.status()["session_cart"]) is cart_kept
 
 
 def test_request_card_decline_and_expiry_issue_nothing(tmp_path: Path) -> None:
@@ -911,19 +741,16 @@ def test_request_card_slow_human_returns_awaiting_then_delivers_one_outcome(
     asyncio.run(run())
 
 
-def test_shop_checkout_denies_when_mandate_expires_during_open_checkout(tmp_path: Path) -> None:
+def test_request_card_denies_when_mandate_expires_while_human_deciding(tmp_path: Path) -> None:
     treasury_addr, _ = _setup_mandate(tmp_path)
     current_time = NOW
 
-    class SlowMerchant(FakeMerchant):
-        async def open_checkout(
-            self, page: Any, expected: Sequence[tuple[ProductRef, int]]
-        ) -> CheckoutResult:
-            nonlocal current_time
-            current_time = NOW + 3600
-            return await super().open_checkout(page, expected)
+    async def slow_approve(_html: str, _timeout: float) -> str:
+        nonlocal current_time
+        current_time = NOW + 3600
+        return "8.00"
 
-    browser = FakeBrowser()
+    browser = FakeBrowser(slow_approve)
     issuer = CountingMockIssuer()
     shop = Shop(
         state_dir=tmp_path,
@@ -931,11 +758,10 @@ def test_shop_checkout_denies_when_mandate_expires_during_open_checkout(tmp_path
         browser=browser,
         chain=FakeChain(balance=Cents(2000)),
         issuer=issuer,
-        merchants={MerchantId.LAZADA: SlowMerchant(CheckoutOpened(total=Cents(800)))},
         clock=lambda: current_time,
     )
 
-    result = asyncio.run(shop.checkout(Cents(1000)))
+    result = asyncio.run(shop.request_card(ShopHost("lazada.sg"), Cents(800)))
     assert result["status"] == "denied"
     assert result["code"] == "expired"
     assert result["total_sgd"] == "8.00"

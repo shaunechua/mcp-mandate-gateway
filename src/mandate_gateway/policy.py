@@ -27,8 +27,6 @@ class Denied:
         "revoked",
         "expired",
         "merchant_not_allowed",
-        "over_ceiling",
-        "card_over_ceiling",
         "over_card_limit",
         "over_per_purchase_cap",
         "insufficient_balance",
@@ -49,16 +47,11 @@ def authorize(
     total: Cents,
     balance: Cents,
     now: int,
-    confirm_under: Cents | None = None,
 ) -> Approved | Denied:
-    if int(total) <= 0 or (confirm_under is not None and int(confirm_under) <= 0):
+    if int(total) <= 0:
         return Denied(
             code="invalid_amount",
-            message=(
-                "Checkout total and confirm_under ceiling must both be positive."
-                if confirm_under is not None
-                else "Amount must be positive."
-            ),
+            message="Amount must be positive.",
         )
 
     if state.revoked_at is not None:
@@ -79,27 +72,7 @@ def authorize(
             message=f"Shop {shop} is not allowed by the active mandate.",
         )
 
-    if confirm_under is not None and int(total) >= int(confirm_under):
-        return Denied(
-            code="over_ceiling",
-            message=(
-                f"Checkout total S${format_sgd(total)} is not below "
-                f"confirm_under ceiling S${format_sgd(confirm_under)}."
-            ),
-        )
-
     card_amount = size_card_amount(total)
-
-    if confirm_under is not None and int(card_amount) > int(confirm_under):
-        return Denied(
-            code="card_over_ceiling",
-            message=(
-                f"Card amount S${format_sgd(card_amount)} exceeds confirm_under ceiling "
-                f"S${format_sgd(confirm_under)} because StraitsX sandbox cards have a "
-                f"$5.00 minimum and whole-SGD sizing. Retry with confirm_under_sgd "
-                f"of at least {format_sgd(card_amount)}."
-            ),
-        )
 
     if int(card_amount) > int(MAX_CARD_CENTS):
         return Denied(
