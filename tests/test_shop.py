@@ -293,15 +293,15 @@ def test_shop_add_to_cart_reports_quantity_not_allowed(
         "max_qty": 5,
     }
 
-    audit = AuditLog(tmp_path / "audit.jsonl")
+    audit = AuditLog.in_state_dir(tmp_path)
     assert isinstance(audit.verify(), AuditValid)
     entries = audit.read_entries()
-    assert len(entries) == 1
-    assert entries[0].kind == "add_to_cart_rejected"
-    assert entries[0].data["reason"] == "quantity_not_allowed"
-    assert entries[0].data["min_qty"] == 2
-    assert entries[0].data["max_qty"] == 5
-    assert entries[0].data["requested"] == 1
+    assert [e.kind for e in entries] == ["mandate_created", "add_to_cart_rejected"]
+    rejected = entries[-1]
+    assert rejected.data["reason"] == "quantity_not_allowed"
+    assert rejected.data["min_qty"] == 2
+    assert rejected.data["max_qty"] == 5
+    assert rejected.data["requested"] == 1
 
 
 @pytest.mark.parametrize(
@@ -529,21 +529,22 @@ def test_request_card_approved_with_corrected_amount_issues_sized_card_and_hides
     assert issued.card_opaque_id not in serialized
     assert "DEMO MOCK CARD" not in serialized
 
-    audit = AuditLog(tmp_path / "audit.jsonl")
+    audit = AuditLog.in_state_dir(tmp_path)
     assert isinstance(audit.verify(), AuditValid)
     entries = audit.read_entries()
     assert [e.kind for e in entries] == [
+        "mandate_created",
         "card_requested",
         "card_request_confirmed",
         "payment_signed",
         "card_issued",
     ]
-    assert entries[1].data["requested_cents"] == 800
-    assert entries[1].data["confirmed_cents"] == 1230
-    assert entries[2].data["merchant"] == "lazada.sg"
+    assert entries[2].data["requested_cents"] == 800
+    assert entries[2].data["confirmed_cents"] == 1230
     assert entries[3].data["merchant"] == "lazada.sg"
-    assert entries[3].data["card_amount_cents"] == 1300
-    assert entries[3].data["total_cents"] == 1230
+    assert entries[4].data["merchant"] == "lazada.sg"
+    assert entries[4].data["card_amount_cents"] == 1300
+    assert entries[4].data["total_cents"] == 1230
 
 
 def test_request_card_decline_and_expiry_issue_nothing(tmp_path: Path) -> None:
@@ -589,8 +590,9 @@ def test_request_card_decline_and_expiry_issue_nothing(tmp_path: Path) -> None:
     assert expire_issuer.issued_cards == []
     assert expire_browser.shown_cards == []
 
-    kinds = [entry.kind for entry in AuditLog(tmp_path / "audit.jsonl").read_entries()]
+    kinds = [entry.kind for entry in AuditLog.in_state_dir(tmp_path).read_entries()]
     assert kinds == [
+        "mandate_created",
         "card_requested",
         "card_request_declined",
         "card_requested",
@@ -621,8 +623,8 @@ def test_request_card_shop_not_allowed_never_asks_human(tmp_path: Path) -> None:
     assert result["shop"] == "shopee.sg"
     assert browser.confirm_pages == []
     assert issuer.issued_cards == []
-    kinds = [entry.kind for entry in AuditLog(tmp_path / "audit.jsonl").read_entries()]
-    assert kinds == ["card_request_denied"]
+    kinds = [entry.kind for entry in AuditLog.in_state_dir(tmp_path).read_entries()]
+    assert kinds == ["mandate_created", "card_request_denied"]
 
 
 def test_request_card_denies_confirmed_amount_over_cap_and_unparseable_amount(
@@ -809,7 +811,13 @@ def test_request_card_denies_when_mandate_replaced_while_human_deciding(tmp_path
     assert result["shop"] == "lazada.sg"
     assert issuer.issued_cards == []
     assert browser.shown_cards == []
-    entries = AuditLog(tmp_path / "audit.jsonl").read_entries()
-    assert [entry.kind for entry in entries] == ["card_requested", "card_request_denied"]
+    entries = AuditLog.in_state_dir(tmp_path).read_entries()
+    assert [entry.kind for entry in entries] == [
+        "mandate_created",
+        "card_requested",
+        "mandate_revoked",
+        "mandate_created",
+        "card_request_denied",
+    ]
     assert entries[-1].data["agent_wallet"] == first_record.terms.agent_wallet
     assert entries[-1].data["code"] == "mandate_changed"

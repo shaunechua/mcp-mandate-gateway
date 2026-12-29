@@ -10,10 +10,11 @@ from eth_account.signers.local import LocalAccount
 from web3 import HTTPProvider
 
 from mandate_gateway import cli
-from mandate_gateway.audit import AuditLog
+from mandate_gateway.audit import AuditLog, db_path_in
 from mandate_gateway.domain import ANY_SHOP, Cents, ShopHost
 from mandate_gateway.fuji import FujiClient, FujiTxUnknown
 from mandate_gateway.mandate import list_mandates
+from mandate_gateway.store import GatewayStore
 
 
 class _FakeFuji:
@@ -53,14 +54,13 @@ def treasury(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> LocalAccount:
     return account
 
 
-def test_corrupt_mandate_file_is_reported_without_a_traceback(
+def test_corrupt_database_is_reported_without_a_traceback(
     tmp_path: Path, treasury: LocalAccount, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    (tmp_path / "mandates").mkdir()
-    (tmp_path / "mandates" / "broken.json").write_text("{not json", encoding="utf-8")
+    db_path_in(tmp_path).write_bytes(b"not sqlite")
 
     assert cli.main(["mandate", "show"]) == 1
-    assert "Cannot read mandate file" in capsys.readouterr().err
+    assert "Cannot read gateway database" in capsys.readouterr().err
 
 
 def test_replacing_a_mandate_returns_old_funds_and_funds_the_new_wallet(
@@ -128,18 +128,18 @@ def test_mandate_create_warns_when_the_rpc_is_down(
 
 
 @pytest.mark.usefixtures("rpc_down")
-def test_status_still_reports_when_the_rpc_is_down_and_the_audit_log_is_corrupt(
+def test_status_still_reports_when_the_rpc_is_down_and_the_database_is_corrupt(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     assert cli.main(CREATE) == 0
-    (tmp_path / "audit.jsonl").write_text("{not json\n", encoding="utf-8")
+    db_path_in(tmp_path).write_bytes(b"not sqlite")
     capsys.readouterr()
 
     assert cli.main(["status"]) == 0
 
     status = json.loads(capsys.readouterr().out)
     assert "connection refused" in status["treasury_balance_error"]
-    assert status["active_mandate"]["remaining_xsgd_sgd"].startswith("error:")
+    assert "active_mandate_error" in status
     assert status["audit"]["valid"] is False
 
 
@@ -163,8 +163,25 @@ def test_mock_default_cli_lifecycle_stays_offline(tmp_path: Path, capsys: pytest
     assert "treasury_xsgd_sgd" not in status
 
     first = list_mandates(tmp_path)[0]
-    audit = AuditLog.in_state_dir(tmp_path)
-    audit.append("card_issued", agent_wallet=first.terms.agent_wallet, card_amount_cents=600)
+    store = GatewayStore(tmp_path)
+    store.record_payment_signed(
+        agent_wallet=first.terms.agent_wallet,
+        merchant="lazada.sg",
+        nonce="0x" + "11" * 32,
+        valid_before=1_900_000_000,
+        card_amount=Cents(600),
+        now=1_700_000_000,
+    )
+    store.record_payment_issued(
+        agent_wallet=first.terms.agent_wallet,
+        merchant="lazada.sg",
+        nonce="0x" + "11" * 32,
+        card_opaque_id="mock_card_1",
+        settlement_tx="0x" + "0" * 64,
+        card_amount=Cents(600),
+        total=Cents(550),
+        now=1_700_000_001,
+    )
     assert cli.main(["mandate", "show"]) == 0
     assert json.loads(capsys.readouterr().out)["mock_xsgd_balance"] == "S$4.00"
 
@@ -172,20 +189,26 @@ def test_mock_default_cli_lifecycle_stays_offline(tmp_path: Path, capsys: pytest
     assert sum(rec.state.revoked_at is None for rec in list_mandates(tmp_path)) == 1
     assert cli.main(["mandate", "revoke"]) == 0
     assert all(rec.state.revoked_at is not None for rec in list_mandates(tmp_path))
+    audit = AuditLog.in_state_dir(tmp_path)
     assert not {"mandate_funded", "mandate_swept"} & {e.kind for e in audit.read_entries()}
+    assert cli.main(["audit", "verify"]) == 0
+    capsys.readouterr()
+    assert cli.main(["audit", "export"]) == 0
+    exported = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert [entry["kind"] for entry in exported] == [e.kind for e in audit.read_entries()]
     assert cli.main(["probe"]) == 1
     assert "live" in capsys.readouterr().err.lower()
 
 
 @pytest.mark.usefixtures("offline")
-def test_mock_status_reports_corrupt_audit(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+def test_mock_status_reports_corrupt_database(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     assert cli.main(CREATE) == 0
-    (tmp_path / "audit.jsonl").write_text("{not json\n", encoding="utf-8")
+    db_path_in(tmp_path).write_bytes(b"not sqlite")
     capsys.readouterr()
     assert cli.main(["status"]) == 0
     status = json.loads(capsys.readouterr().out)
     assert "treasury_balance_error" not in status
-    assert status["active_mandate"]["remaining_xsgd_sgd"].startswith("error:")
+    assert "active_mandate_error" in status
     assert status["audit"]["valid"] is False
 
 

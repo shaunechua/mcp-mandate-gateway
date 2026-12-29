@@ -1,8 +1,11 @@
-"""Behavioral tests for the hash-chained JSONL audit log."""
+"""Behavioral tests for the hash-chained SQLite audit log."""
 
 from __future__ import annotations
 
 import json
+import sqlite3
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -10,8 +13,8 @@ import pytest
 from mandate_gateway.audit import AuditBroken, AuditLog, AuditValid
 
 
-def test_audit_chain_verifies_and_detects_first_edited_line(tmp_path: Path) -> None:
-    log = AuditLog(tmp_path / "audit.jsonl")
+def test_audit_chain_verifies_and_detects_edited_or_deleted_row(tmp_path: Path) -> None:
+    log = AuditLog(tmp_path / "gateway.db")
     assert log.verify() == AuditValid(count=0, head_hash="0" * 64)
 
     e1 = log.append("mandate_created", agent_wallet="0xabc", budget_cents=2000)
@@ -22,19 +25,31 @@ def test_audit_chain_verifies_and_detects_first_edited_line(tmp_path: Path) -> N
     assert e3.prev_hash == e2.hash
     assert log.verify() == AuditValid(count=3, head_hash=e3.hash)
 
-    lines = log.path.read_text(encoding="utf-8").splitlines()
-    tampered = json.loads(lines[1])
-    tampered["data"]["valid_before"] = 9_999_999_999
-    lines[1] = json.dumps(tampered, sort_keys=True, separators=(",", ":"))
-    log.path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    exported = log.export_jsonl().splitlines()
+    assert len(exported) == 3
+    assert json.loads(exported[1])["data"]["valid_before"] == 1_700_000_500
+
+    with closing(sqlite3.connect(log.path)) as conn:
+        tampered = json.dumps({"nonce": "0x123", "valid_before": 9_999_999_999}, sort_keys=True)
+        conn.execute("UPDATE audit_entries SET data_json = ? WHERE seq = 2", (tampered,))
+        conn.commit()
 
     result = log.verify()
     assert isinstance(result, AuditBroken)
     assert result.line == 2
 
+    # Deleting a row creates a sequence gap that verify() catches.
+    with closing(sqlite3.connect(log.path)) as conn:
+        conn.execute("DELETE FROM audit_entries WHERE seq = 2")
+        conn.commit()
+
+    gap_result = log.verify()
+    assert isinstance(gap_result, AuditBroken)
+    assert gap_result.line == 2
+
 
 def test_audit_refuses_secret_fields(tmp_path: Path) -> None:
-    log = AuditLog(tmp_path / "audit.jsonl")
+    log = AuditLog(tmp_path / "gateway.db")
     with pytest.raises(ValueError):
         log.append("card_issued", card_html="<html>secret</html>")
     with pytest.raises(ValueError):
@@ -42,27 +57,26 @@ def test_audit_refuses_secret_fields(tmp_path: Path) -> None:
     assert not log.path.exists()
 
 
-def test_audit_append_reads_long_utf8_crlf_tail_and_empty_file(tmp_path: Path) -> None:
-    log = AuditLog(tmp_path / "audit.jsonl")
-    log.path.write_bytes(b"")
-    e1 = log.append("seed", note="日本語🚀é" * 1500)
-    raw = json.loads(log.path.read_text(encoding="utf-8").splitlines()[0])
-    line = json.dumps(raw, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
-    assert len(line.encode("utf-8")) > 10_000
-    log.path.write_bytes((line + "\r\n").encode("utf-8"))
+def test_audit_concurrent_appends_preserve_valid_chain(tmp_path: Path) -> None:
+    log = AuditLog(tmp_path / "gateway.db")
 
-    e2 = log.append("after_crlf", ok=True)
-    assert (e2.seq, e2.prev_hash) == (2, e1.hash)
-    assert log.verify() == AuditValid(count=2, head_hash=e2.hash)
+    def worker(idx: int) -> int:
+        entry = log.append("concurrent_event", idx=idx)
+        return entry.seq
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        seqs = list(pool.map(worker, range(24)))
+
+    assert sorted(seqs) == list(range(1, 25))
+    result = log.verify()
+    assert isinstance(result, AuditValid)
+    assert result.count == 24
 
 
-def test_audit_append_raises_on_malformed_tail(tmp_path: Path) -> None:
-    log = AuditLog(tmp_path / "audit.jsonl")
-    log.append("seed", ok=True)
-    with log.path.open("ab") as handle:
-        handle.write(b"{broken json\r\n   \r\n")
-    before = log.path.read_bytes()
+def test_audit_verify_reports_corrupt_database(tmp_path: Path) -> None:
+    log = AuditLog(tmp_path / "gateway.db")
+    log.path.write_bytes(b"not a sqlite database")
 
-    with pytest.raises(json.JSONDecodeError):
-        log.append("next", ok=True)
-    assert log.path.read_bytes() == before
+    result = log.verify()
+    assert isinstance(result, AuditBroken)
+    assert result.line == 1

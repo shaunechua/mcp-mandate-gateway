@@ -42,6 +42,7 @@ from mandate_gateway.mandate import (
     normalize_address,
 )
 from mandate_gateway.server import run_stdio_server
+from mandate_gateway.store import StoreError
 from mandate_gateway.straitsx import CardIssueFailed, probe_card_api
 
 
@@ -116,7 +117,7 @@ def _cmd_mandate_create(args: argparse.Namespace) -> int:
     now = int(time.time())
     expires_at = now + int(args.ttl_hours * 3600)
 
-    record, revoked = create_mandate(
+    record, _revoked = create_mandate(
         state_dir,
         treasury_private_key=treasury_key,
         budget=budget,
@@ -128,21 +129,6 @@ def _cmd_mandate_create(args: argparse.Namespace) -> int:
     )
 
     audit = AuditLog.in_state_dir(state_dir)
-    for old in revoked:
-        audit.append(
-            "mandate_revoked",
-            agent_wallet=old.terms.agent_wallet,
-            reason="replaced",
-        )
-    audit.append(
-        "mandate_created",
-        treasury=record.terms.treasury,
-        agent_wallet=record.terms.agent_wallet,
-        merchants=sorted(record.terms.merchants),
-        budget_cents=int(record.terms.budget),
-        per_purchase_cap_cents=int(record.terms.per_purchase_cap),
-        expires_at=record.terms.expires_at,
-    )
 
     print(f"Mandate created for agent wallet: {record.terms.agent_wallet}")
     print(f"Treasury anchor: {record.terms.treasury}")
@@ -217,11 +203,6 @@ def _cmd_mandate_revoke(_args: argparse.Namespace) -> int:
     updated = mark_mandate_revoked(state_dir, target.terms.agent_wallet)
     audit = AuditLog.in_state_dir(state_dir)
     if target.state.revoked_at is None:
-        audit.append(
-            "mandate_revoked",
-            agent_wallet=updated.terms.agent_wallet,
-            revoked_at=updated.state.revoked_at,
-        )
         print(f"Revoked mandate for agent wallet {updated.terms.agent_wallet}.")
     else:
         suffix = "; retrying XSGD sweep." if mode == "live" else "."
@@ -253,7 +234,6 @@ def _cmd_status(_args: argparse.Namespace) -> int:
     treasury = _resolve_treasury_address_for_cli()
     fuji = FujiClient() if mode == "live" else None
     agent_chain: ChainClient = MockChain(state_dir) if fuji is None else fuji
-    active = _active_mandate(state_dir)
 
     output: dict[str, Any] = {
         "mode": mode,
@@ -267,6 +247,12 @@ def _cmd_status(_args: argparse.Namespace) -> int:
             output["treasury_avax"] = f"{fuji.avax_balance_wei(treasury) / 10**18:.6f}"
         except FujiError as exc:
             output["treasury_balance_error"] = str(exc)
+
+    try:
+        active = _active_mandate(state_dir)
+    except (MandateVerificationError, StoreError) as exc:
+        output["active_mandate_error"] = str(exc)
+        active = None
 
     if active is not None:
         try:
@@ -288,6 +274,11 @@ def _cmd_audit_verify(_args: argparse.Namespace) -> int:
         case AuditBroken(line=line, reason=reason):
             print(f"BROKEN at line {line}: {reason}", file=sys.stderr)
             return 1
+
+
+def _cmd_audit_export(_args: argparse.Namespace) -> int:
+    sys.stdout.write(AuditLog.in_state_dir(resolve_state_dir()).export_jsonl())
+    return 0
 
 
 def _cmd_probe(_args: argparse.Namespace) -> int:
@@ -376,7 +367,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     audit_parser = sub.add_parser("audit", help="Inspect the hash-chained audit log.")
     audit_sub = audit_parser.add_subparsers(dest="audit_command", required=True)
-    audit_sub.add_parser("verify", help="Verify the hash chain in audit.jsonl.").set_defaults(func=_cmd_audit_verify)
+    audit_sub.add_parser(
+        "verify", help="Verify the hash chain in gateway.db."
+    ).set_defaults(func=_cmd_audit_verify)
+    audit_sub.add_parser(
+        "export", help="Export the audit log as JSONL to stdout."
+    ).set_defaults(func=_cmd_audit_export)
 
     sub.add_parser(
         "probe",
@@ -401,6 +397,7 @@ def main(argv: list[str] | None = None) -> int:
         ActiveMandateExistsError,
         CardIssueFailed,
         MandateVerificationError,
+        StoreError,
         ValueError,
         RuntimeError,
     ) as exc:

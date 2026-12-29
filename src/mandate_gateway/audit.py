@@ -1,17 +1,22 @@
-"""Append-only hash-chained JSONL audit log."""
+"""Append-only hash-chained SQLite audit log."""
 
 from __future__ import annotations
 
 import hashlib
-import io
 import json
+import os
+import sqlite3
 import time
+from collections.abc import Generator
+from contextlib import closing, contextmanager
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
+DB_FILENAME = "gateway.db"
 GENESIS_HASH = "0" * 64
-_TAIL_CHUNK_SIZE = 4096
+_SQLITE_TIMEOUT_S = 30.0
+_SQLITE_BUSY_TIMEOUT_MS = 30_000
 _FORBIDDEN_AUDIT_KEYS = frozenset({
     "card_html",
     "private_key",
@@ -20,6 +25,17 @@ _FORBIDDEN_AUDIT_KEYS = frozenset({
     "pan",
     "cvv",
 })
+
+_AUDIT_SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS audit_entries (
+    seq INTEGER PRIMARY KEY,
+    ts INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    data_json TEXT NOT NULL,
+    prev_hash TEXT NOT NULL,
+    hash TEXT NOT NULL
+);
+"""
 
 
 @dataclass(frozen=True)
@@ -50,18 +66,22 @@ class AuditBroken:
         return {"valid": False, "broken_line": self.line, "reason": self.reason}
 
 
-def _reject_forbidden_keys(value: Any) -> None:
+def db_path_in(state_dir: Path) -> Path:
+    return state_dir / DB_FILENAME
+
+
+def reject_forbidden_keys(value: Any) -> None:
     if isinstance(value, dict):
         for key, item in value.items():
             if str(key).lower() in _FORBIDDEN_AUDIT_KEYS:
                 raise ValueError(f"Refusing to log sensitive field {key!r} to audit log")
-            _reject_forbidden_keys(item)
+            reject_forbidden_keys(item)
     elif isinstance(value, list):
         for item in value:
-            _reject_forbidden_keys(item)
+            reject_forbidden_keys(item)
 
 
-def _compute_entry_hash(
+def compute_entry_hash(
     *,
     seq: int,
     ts: int,
@@ -80,24 +100,106 @@ def _compute_entry_hash(
     return hashlib.sha256(canonical).hexdigest()
 
 
-def _read_last_nonblank_line(path: Path) -> str | None:
-    with path.open("rb") as handle:
-        pos = handle.seek(0, io.SEEK_END)
-        buf = b""
-        while pos > 0:
-            read_size = min(_TAIL_CHUNK_SIZE, pos)
-            pos -= read_size
-            handle.seek(pos)
-            buf = handle.read(read_size) + buf
-            trimmed = buf.rstrip(b" \t\r\n")
-            if not trimmed:
-                buf = b""
-                continue
-            _, sep, tail = trimmed.rpartition(b"\n")
-            if sep or pos == 0:
-                return tail.decode("utf-8")
-            buf = trimmed
-    return None
+def connect_sqlite(path: Path) -> sqlite3.Connection:
+    existed = path.exists()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(path, timeout=_SQLITE_TIMEOUT_S, isolation_level=None)
+    conn.row_factory = sqlite3.Row
+    try:
+        conn.execute(f"PRAGMA busy_timeout = {_SQLITE_BUSY_TIMEOUT_MS}")
+        conn.execute("PRAGMA journal_mode = WAL")
+        conn.execute("PRAGMA synchronous = FULL")
+        conn.execute("PRAGMA foreign_keys = ON")
+        if not existed and os.name != "nt":
+            os.chmod(path, 0o600)
+    except Exception:
+        conn.close()
+        raise
+    return conn
+
+
+@contextmanager
+def write_tx(conn: sqlite3.Connection) -> Generator[sqlite3.Connection]:
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        yield conn
+    except BaseException:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise
+    else:
+        conn.execute("COMMIT")
+
+
+def ensure_audit_schema(conn: sqlite3.Connection) -> None:
+    conn.executescript(_AUDIT_SCHEMA_SQL)
+
+
+def append_audit_tx(
+    conn: sqlite3.Connection,
+    kind: str,
+    data: dict[str, Any],
+    *,
+    ts: int | None = None,
+) -> AuditEntry:
+    if not kind:
+        raise ValueError("Audit event kind must be non-empty")
+    reject_forbidden_keys(data)
+
+    row = conn.execute(
+        "SELECT seq, hash FROM audit_entries ORDER BY seq DESC LIMIT 1"
+    ).fetchone()
+    if row is None:
+        seq = 1
+        prev_hash = GENESIS_HASH
+    else:
+        seq = int(row["seq"]) + 1
+        prev_hash = str(row["hash"])
+
+    entry_ts = int(time.time()) if ts is None else ts
+    data_json = json.dumps(data, sort_keys=True, separators=(",", ":"))
+    digest = compute_entry_hash(
+        seq=seq,
+        ts=entry_ts,
+        kind=kind,
+        data=data,
+        prev_hash=prev_hash,
+    )
+    conn.execute(
+        """
+        INSERT INTO audit_entries (seq, ts, kind, data_json, prev_hash, hash)
+        VALUES (?, ?, ?, ?, ?, ?)
+        """,
+        (seq, entry_ts, kind, data_json, prev_hash, digest),
+    )
+    return AuditEntry(
+        seq=seq,
+        ts=entry_ts,
+        kind=kind,
+        data=dict(data),
+        prev_hash=prev_hash,
+        hash=digest,
+    )
+
+
+def format_audit_jsonl(entries: list[AuditEntry]) -> str:
+    if not entries:
+        return ""
+    return (
+        "\n".join(
+            json.dumps(asdict(entry), sort_keys=True, separators=(",", ":"))
+            for entry in entries
+        )
+        + "\n"
+    )
+
+
+def _table_exists(conn: sqlite3.Connection, table: str) -> bool:
+    row = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+        (table,),
+    ).fetchone()
+    return row is not None
 
 
 class AuditLog:
@@ -106,7 +208,7 @@ class AuditLog:
 
     @classmethod
     def in_state_dir(cls, state_dir: Path) -> AuditLog:
-        return cls(state_dir / "audit.jsonl")
+        return cls(db_path_in(state_dir))
 
     @property
     def path(self) -> Path:
@@ -115,102 +217,84 @@ class AuditLog:
     def append(self, kind: str, **data: Any) -> AuditEntry:
         if not kind:
             raise ValueError("Audit event kind must be non-empty")
-        _reject_forbidden_keys(data)
-
-        prev_hash = GENESIS_HASH
-        seq = 1
-        if self._path.exists():
-            last_line = _read_last_nonblank_line(self._path)
-            if last_line is not None:
-                last = json.loads(last_line)
-                seq = int(last["seq"]) + 1
-                prev_hash = str(last["hash"])
-
-        ts = int(time.time())
-        digest = _compute_entry_hash(
-            seq=seq,
-            ts=ts,
-            kind=kind,
-            data=data,
-            prev_hash=prev_hash,
-        )
-        entry = AuditEntry(
-            seq=seq,
-            ts=ts,
-            kind=kind,
-            data=data,
-            prev_hash=prev_hash,
-            hash=digest,
-        )
-        self._path.parent.mkdir(parents=True, exist_ok=True)
-        with self._path.open("a", encoding="utf-8") as handle:
-            handle.write(json.dumps(asdict(entry), sort_keys=True, separators=(",", ":")) + "\n")
-            handle.flush()
-        return entry
+        reject_forbidden_keys(data)
+        with closing(connect_sqlite(self._path)) as conn:
+            ensure_audit_schema(conn)
+            with write_tx(conn):
+                return append_audit_tx(conn, kind, data)
 
     def read_entries(self) -> list[AuditEntry]:
         if not self._path.exists():
             return []
+        with closing(connect_sqlite(self._path)) as conn:
+            if not _table_exists(conn, "audit_entries"):
+                return []
+            rows = conn.execute(
+                "SELECT seq, ts, kind, data_json, prev_hash, hash FROM audit_entries ORDER BY seq ASC"
+            ).fetchall()
         entries: list[AuditEntry] = []
-        for raw_line in self._path.read_text(encoding="utf-8").splitlines():
-            if not raw_line.strip():
-                continue
-            item = json.loads(raw_line)
+        for row in rows:
+            data = json.loads(str(row["data_json"]))
             entries.append(
                 AuditEntry(
-                    seq=int(item["seq"]),
-                    ts=int(item["ts"]),
-                    kind=str(item["kind"]),
-                    data=dict(item["data"]),
-                    prev_hash=str(item["prev_hash"]),
-                    hash=str(item["hash"]),
+                    seq=int(row["seq"]),
+                    ts=int(row["ts"]),
+                    kind=str(row["kind"]),
+                    data=dict(data),
+                    prev_hash=str(row["prev_hash"]),
+                    hash=str(row["hash"]),
                 )
             )
         return entries
+
+    def export_jsonl(self) -> str:
+        return format_audit_jsonl(self.read_entries())
 
     def verify(self) -> AuditValid | AuditBroken:
         if not self._path.exists():
             return AuditValid(count=0, head_hash=GENESIS_HASH)
 
-        lines = self._path.read_text(encoding="utf-8").splitlines()
+        try:
+            with closing(connect_sqlite(self._path)) as conn:
+                if not _table_exists(conn, "audit_entries"):
+                    return AuditValid(count=0, head_hash=GENESIS_HASH)
+                rows = conn.execute(
+                    "SELECT seq, ts, kind, data_json, prev_hash, hash "
+                    "FROM audit_entries ORDER BY seq ASC"
+                ).fetchall()
+        except sqlite3.DatabaseError as exc:
+            return AuditBroken(line=1, reason=f"corrupt audit database: {exc}")
+
         expected_prev = GENESIS_HASH
         count = 0
 
-        for idx, raw_line in enumerate(lines, start=1):
-            if not raw_line.strip():
-                return AuditBroken(line=idx, reason="blank line in audit chain")
-            try:
-                record = json.loads(raw_line)
-            except json.JSONDecodeError as exc:
-                return AuditBroken(line=idx, reason=f"invalid JSON: {exc.msg}")
-            if not isinstance(record, dict):
-                return AuditBroken(line=idx, reason="entry is not a JSON object")
-
-            required = ("seq", "ts", "kind", "data", "prev_hash", "hash")
-            if any(field not in record for field in required):
-                return AuditBroken(line=idx, reason="missing required audit fields")
-
-            if record["seq"] != idx:
+        for idx, row in enumerate(rows, start=1):
+            seq = row["seq"]
+            if seq != idx:
                 return AuditBroken(
                     line=idx,
-                    reason=f"sequence mismatch: expected {idx}, found {record['seq']!r}",
+                    reason=f"sequence mismatch: expected {idx}, found {seq!r}",
                 )
-            if record["prev_hash"] != expected_prev:
+            if row["prev_hash"] != expected_prev:
                 return AuditBroken(line=idx, reason="prev_hash chain mismatch")
-            if not isinstance(record["data"], dict):
+            try:
+                data = json.loads(str(row["data_json"]))
+            except (TypeError, ValueError) as exc:
+                return AuditBroken(line=idx, reason=f"invalid JSON in data: {exc}")
+            if not isinstance(data, dict):
                 return AuditBroken(line=idx, reason="data field is not a JSON object")
 
-            expected_hash = _compute_entry_hash(
-                seq=int(record["seq"]),
-                ts=int(record["ts"]),
-                kind=str(record["kind"]),
-                data=record["data"],
-                prev_hash=str(record["prev_hash"]),
+            expected_hash = compute_entry_hash(
+                seq=int(seq),
+                ts=int(row["ts"]),
+                kind=str(row["kind"]),
+                data=data,
+                prev_hash=str(row["prev_hash"]),
             )
-            if record["hash"] != expected_hash:
+            if row["hash"] != expected_hash:
                 return AuditBroken(line=idx, reason="entry hash mismatch")
 
-            expected_prev = str(record["hash"])
+            expected_prev = str(row["hash"])
             count += 1
 
         return AuditValid(count=count, head_hash=expected_prev)

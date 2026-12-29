@@ -35,6 +35,7 @@ from mandate_gateway.mandate import (
 )
 from mandate_gateway.merchants import MERCHANTS, Merchant
 from mandate_gateway.policy import Approved, Denied, authorize
+from mandate_gateway.store import GatewayStore, StoreError
 from mandate_gateway.straitsx import (
     DEFAULT_CARDHOLDER_NAME,
     CardIssueFailed,
@@ -82,6 +83,7 @@ class Shop:
         self._mode: GatewayMode = mode
         self._clock = clock or (lambda: int(time.time()))
         self._confirm_poll_s = confirm_poll_s
+        self._store = GatewayStore(state_dir)
         self._audit = AuditLog.in_state_dir(state_dir)
         self._issuance_lock = asyncio.Lock()
         # Each merchant has one browser tab. A second navigation aborts the first, and a read
@@ -250,50 +252,33 @@ class Shop:
                 return _human_action_response(result)
 
     def _reconcile_unsettled_payments(self, agent_wallet: str, now: int) -> dict[str, Any] | None:
-        entries = self._audit.read_entries()
-        pending: dict[str, int] = {}
-        resolved: set[str] = set()
-        target = agent_wallet.lower()
-
-        for entry in entries:
-            entry_wallet = str(entry.data.get("agent_wallet", "")).lower()
-            nonce = str(entry.data.get("nonce", ""))
-            if not nonce or entry_wallet != target:
-                continue
-            if entry.kind == "payment_signed":
-                pending[nonce] = int(entry.data.get("valid_before", 0))
-            elif entry.kind in ("card_issued", "payment_failed", "payment_cleared"):
-                resolved.add(nonce)
-
-        for nonce, valid_before in pending.items():
-            if nonce in resolved:
-                continue
-            used = self._chain.authorization_used(agent_wallet, nonce)
+        for payment in self._store.unsettled_payments(agent_wallet):
+            used = self._chain.authorization_used(agent_wallet, payment.nonce)
             if used:
                 return {
                     "status": "blocked",
                     "reason": "unreconciled_payment_used",
                     "message": (
-                        f"Earlier payment authorization {nonce} from agent wallet {agent_wallet} "
+                        f"Earlier payment authorization {payment.nonce} from agent wallet {agent_wallet} "
                         "settled on-chain without a recorded card. Human review is required before "
                         "issuing another card."
                     ),
                 }
-            if now > valid_before:
-                self._audit.append(
-                    "payment_cleared",
+            if now > payment.valid_before:
+                self._store.record_payment_cleared(
                     agent_wallet=agent_wallet,
-                    nonce=nonce,
+                    nonce=payment.nonce,
                     reason="expired_unused",
+                    now=now,
                 )
                 continue
             return {
                 "status": "blocked",
                 "reason": "unreconciled_payment_pending",
                 "message": (
-                    f"Earlier signed payment authorization {nonce} has an unknown outcome and "
-                    f"remains valid until unix timestamp {valid_before}. Wait until expiry "
-                    "or reconcile manually before retrying checkout."
+                    f"Earlier signed payment authorization {payment.nonce} has an unknown outcome and "
+                    f"remains valid until unix timestamp {payment.valid_before}. Wait until expiry "
+                    "or reconcile manually before retrying."
                 ),
             }
 
@@ -376,13 +361,13 @@ class Shop:
         def _on_signed(nonce: str, valid_before: int) -> None:
             nonlocal signed_nonce
             signed_nonce = nonce
-            self._audit.append(
-                "payment_signed",
+            self._store.record_payment_signed(
                 agent_wallet=record.terms.agent_wallet,
                 merchant=merchant_label,
                 nonce=nonce,
                 valid_before=valid_before,
-                card_amount_cents=int(card_amount),
+                card_amount=card_amount,
+                now=self._clock(),
             )
 
         try:
@@ -394,11 +379,11 @@ class Shop:
             )
         except CardIssueFailed as exc:
             if signed_nonce is not None:
-                self._audit.append(
-                    "payment_failed",
+                self._store.record_payment_failed(
                     agent_wallet=record.terms.agent_wallet,
                     nonce=signed_nonce,
                     error=str(exc),
+                    now=self._clock(),
                 )
             else:
                 self._audit.append(
@@ -412,12 +397,12 @@ class Shop:
                 "message": str(exc),
             }
         except CardIssueUnknown as exc:
-            self._audit.append(
-                "payment_unknown",
+            self._store.record_payment_unknown(
                 agent_wallet=record.terms.agent_wallet,
                 nonce=exc.nonce,
                 valid_before=exc.valid_before,
                 error=str(exc),
+                now=self._clock(),
             )
             return {
                 "status": "error",
@@ -427,15 +412,15 @@ class Shop:
                 "valid_before": exc.valid_before,
             }
 
-        self._audit.append(
-            "card_issued",
+        self._store.record_payment_issued(
             agent_wallet=record.terms.agent_wallet,
             merchant=merchant_label,
             nonce=signed_nonce or "",
             card_opaque_id=issued.card_opaque_id,
             settlement_tx=issued.settlement_tx,
-            card_amount_cents=int(card_amount),
-            total_cents=int(total),
+            card_amount=card_amount,
+            total=total,
+            now=self._clock(),
         )
         await self._browser.show_card(issued.card_html)
         return issued
@@ -649,7 +634,7 @@ class Shop:
     def status(self) -> dict[str, Any]:
         try:
             mandate_info = self._mandate_status()
-        except MandateVerificationError as exc:
+        except (MandateVerificationError, StoreError) as exc:
             mandate_info = {"status": "invalid", "error": str(exc)}
 
         return {

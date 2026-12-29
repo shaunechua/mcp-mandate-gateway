@@ -16,14 +16,12 @@ from web3 import Web3
 from web3.exceptions import Web3Exception
 from web3.types import TxParams, Wei
 
-from mandate_gateway.audit import AuditLog
 from mandate_gateway.domain import Cents, cents_to_xsgd_units, xsgd_units_to_cents
 from mandate_gateway.mandate import (
     FUJI_CHAIN_ID,
-    mandate_file_path,
     normalize_address,
-    read_mandate_file,
 )
+from mandate_gateway.store import GatewayStore, StoreError
 
 FUJI_RPC_URL = "https://api.avax-test.network/ext/bc/C/rpc"
 FUJI_NETWORK = "eip155:43113"
@@ -113,29 +111,17 @@ class ChainClient(Protocol):
 
 
 class MockChain:
-    """Offline ChainClient backed by stored mandate budgets and card_issued audit entries."""
+    """Offline ChainClient backed by stored mandate budgets and issued payments in SQLite."""
 
     def __init__(self, state_dir: Path) -> None:
-        self._state_dir = state_dir
-        self._audit = AuditLog.in_state_dir(state_dir)
+        self._store = GatewayStore(state_dir)
 
     def xsgd_balance(self, address: str) -> Cents:
         normalized = normalize_address(address)
-        path = mandate_file_path(self._state_dir, normalized)
-        if not path.exists():
-            return Cents(0)
-        record = read_mandate_file(path)
-        target = normalized.lower()
         try:
-            spent = sum(
-                int(entry.data.get("card_amount_cents", 0))
-                for entry in self._audit.read_entries()
-                if entry.kind == "card_issued"
-                and str(entry.data.get("agent_wallet", "")).lower() == target
-            )
-        except (KeyError, TypeError, ValueError) as exc:
-            raise FujiError(f"Cannot compute mock balance from the audit log: {exc}") from exc
-        return Cents(max(0, int(record.terms.budget) - spent))
+            return self._store.mock_balance(normalized)
+        except StoreError as exc:
+            raise FujiError(f"Cannot compute mock balance from gateway database: {exc}") from exc
 
     def authorization_used(self, agent: str, nonce: str) -> bool:
         return False

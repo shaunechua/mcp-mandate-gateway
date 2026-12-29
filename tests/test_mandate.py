@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
-import json
+import sqlite3
+from contextlib import closing
 from pathlib import Path
 
 import pytest
 from eth_account import Account
 from eth_account.messages import encode_typed_data
 
+from mandate_gateway.audit import db_path_in
 from mandate_gateway.domain import ANY_SHOP, Cents, MerchantId, ShopHost
 from mandate_gateway.mandate import (
     ActiveMandateExistsError,
@@ -18,10 +20,9 @@ from mandate_gateway.mandate import (
     MandateVerificationError,
     build_mandate_typed_data,
     create_mandate,
+    list_mandates,
     load_latest_mandate,
-    mandate_file_path,
     mark_mandate_revoked,
-    read_mandate_file,
     save_new_mandate,
 )
 from mandate_gateway.policy import Denied, authorize
@@ -39,10 +40,12 @@ def test_mandate_edited_cap_fails_verification(tmp_path: Path) -> None:
         expires_at=NOW + 3600,
         now=NOW,
     )
-    path = mandate_file_path(tmp_path, record.terms.agent_wallet)
-    raw = json.loads(path.read_text(encoding="utf-8"))
-    raw["terms"]["per_purchase_cap"] = 2000
-    path.write_text(json.dumps(raw), encoding="utf-8")
+    with closing(sqlite3.connect(db_path_in(tmp_path))) as conn:
+        conn.execute(
+            "UPDATE mandates SET per_purchase_cap_cents = 2000 WHERE agent_wallet = ?",
+            (record.terms.agent_wallet,),
+        )
+        conn.commit()
 
     with pytest.raises(MandateVerificationError):
         load_latest_mandate(tmp_path, expected_treasury=treasury.address)
@@ -129,12 +132,11 @@ def test_create_with_active_mandate_refuses_and_replace_keeps_old_key_file(tmp_p
     assert second.terms.agent_wallet != first.terms.agent_wallet
     assert [rec.terms.agent_wallet for rec in revoked] == [first.terms.agent_wallet]
 
-    old_path = mandate_file_path(tmp_path, first.terms.agent_wallet)
-    new_path = mandate_file_path(tmp_path, second.terms.agent_wallet)
-    assert old_path.exists()
-    assert new_path.exists()
+    stored = {rec.terms.agent_wallet: rec for rec in list_mandates(tmp_path)}
+    assert first.terms.agent_wallet in stored
+    assert second.terms.agent_wallet in stored
 
-    old_loaded = read_mandate_file(old_path)
+    old_loaded = stored[first.terms.agent_wallet]
     assert old_loaded.state.revoked_at is not None
     assert old_loaded.state.agent_private_key == first.state.agent_private_key
 

@@ -2,11 +2,9 @@
 
 from __future__ import annotations
 
-import json
-import os
 import secrets
 import time
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -25,6 +23,12 @@ from mandate_gateway.domain import (
     format_sgd,
     is_same_or_subdomain,
     parse_shop_host,
+)
+from mandate_gateway.store import (
+    ActiveMandateConflict,
+    GatewayStore,
+    MandateRow,
+    StoreError,
 )
 
 FUJI_CHAIN_ID = 43113
@@ -74,6 +78,7 @@ class MandateState:
     revoked_at: int | None
     agent_private_key: str = ""
     created_at: int = 0
+    derivation_index: int | None = None
 
     def __repr__(self) -> str:
         return (
@@ -197,114 +202,74 @@ def verify_mandate(
         )
 
 
-def mandates_dir(state_dir: Path) -> Path:
-    return state_dir / "mandates"
+def _record_to_row(record: MandateRecord) -> MandateRow:
+    return MandateRow(
+        agent_wallet=normalize_address(record.terms.agent_wallet),
+        treasury=normalize_address(record.terms.treasury),
+        merchants=tuple(sorted(record.terms.merchants)),
+        per_purchase_cap=record.terms.per_purchase_cap,
+        budget=record.terms.budget,
+        expires_at=record.terms.expires_at,
+        nonce=record.terms.nonce,
+        signature=record.state.signature,
+        revoked_at=record.state.revoked_at,
+        agent_private_key=record.state.agent_private_key,
+        created_at=record.state.created_at,
+        derivation_index=record.state.derivation_index,
+    )
 
 
-def mandate_file_path(state_dir: Path, agent_wallet: str) -> Path:
-    return mandates_dir(state_dir) / f"{normalize_address(agent_wallet)}.json"
-
-
-def _serialize_record(record: MandateRecord) -> dict[str, Any]:
-    return {
-        "terms": {
-            "treasury": normalize_address(record.terms.treasury),
-            "agent_wallet": normalize_address(record.terms.agent_wallet),
-            "merchants": sorted(record.terms.merchants),
-            "per_purchase_cap": int(record.terms.per_purchase_cap),
-            "budget": int(record.terms.budget),
-            "expires_at": record.terms.expires_at,
-            "nonce": record.terms.nonce,
-        },
-        "state": {
-            "signature": record.state.signature,
-            "revoked_at": record.state.revoked_at,
-            "agent_private_key": record.state.agent_private_key,
-            "created_at": record.state.created_at,
-        },
-    }
-
-
-def _deserialize_record(raw: dict[str, Any]) -> MandateRecord:
-    if not isinstance(raw, dict) or "terms" not in raw or "state" not in raw:
-        raise MandateVerificationError("Malformed mandate file structure")
-    terms_raw = raw["terms"]
-    state_raw = raw["state"]
-    if not isinstance(terms_raw, dict) or not isinstance(state_raw, dict):
-        raise MandateVerificationError("Malformed mandate file sections")
-
+def _row_to_record(row: MandateRow) -> MandateRecord:
     try:
-        merchants_list = terms_raw["merchants"]
-        if not isinstance(merchants_list, list) or not all(
-            isinstance(item, str) for item in merchants_list
-        ):
-            raise ValueError("merchants must be a list of strings")
-        merchants = frozenset(ShopHost(item) for item in merchants_list)
         terms = MandateTerms(
-            treasury=normalize_address(terms_raw["treasury"]),
-            agent_wallet=normalize_address(terms_raw["agent_wallet"]),
-            merchants=merchants,
-            per_purchase_cap=Cents(int(terms_raw["per_purchase_cap"])),
-            budget=Cents(int(terms_raw["budget"])),
-            expires_at=int(terms_raw["expires_at"]),
-            nonce=str(terms_raw["nonce"]),
+            treasury=normalize_address(row.treasury),
+            agent_wallet=normalize_address(row.agent_wallet),
+            merchants=frozenset(ShopHost(item) for item in row.merchants),
+            per_purchase_cap=row.per_purchase_cap,
+            budget=row.budget,
+            expires_at=row.expires_at,
+            nonce=row.nonce,
         )
-        revoked_raw = state_raw.get("revoked_at")
-        revoked_at = None if revoked_raw is None else int(revoked_raw)
         state = MandateState(
-            signature=str(state_raw["signature"]),
-            revoked_at=revoked_at,
-            agent_private_key=str(state_raw.get("agent_private_key", "")),
-            created_at=int(state_raw.get("created_at", 0)),
+            signature=row.signature,
+            revoked_at=row.revoked_at,
+            agent_private_key=row.agent_private_key,
+            created_at=row.created_at,
+            derivation_index=row.derivation_index,
         )
-    except (KeyError, TypeError, ValueError) as exc:
+    except (TypeError, ValueError) as exc:
         raise MandateVerificationError(f"Invalid mandate fields: {exc}") from exc
-
     return MandateRecord(terms=terms, state=state)
 
 
-def _write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = path.with_name(f".{path.name}.{secrets.token_hex(6)}.tmp")
-    content = json.dumps(payload, indent=2, sort_keys=True) + "\n"
-    tmp_path.write_text(content, encoding="utf-8")
-    if os.name != "nt":
-        os.chmod(tmp_path, 0o600)
-    tmp_path.replace(path)
-
-
-def save_new_mandate(state_dir: Path, record: MandateRecord) -> Path:
-    path = mandate_file_path(state_dir, record.terms.agent_wallet)
-    if path.exists():
-        raise FileExistsError(f"Mandate file already exists for {record.terms.agent_wallet}")
-    _write_json_atomic(path, _serialize_record(record))
-    return path
-
-
-def read_mandate_file(path: Path) -> MandateRecord:
+def save_new_mandate(state_dir: Path, record: MandateRecord) -> None:
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        raise MandateVerificationError(f"Cannot read mandate file {path}: {exc}") from exc
-    return _deserialize_record(raw)
+        GatewayStore(state_dir).save_mandate(
+            _record_to_row(record),
+            replace_existing=False,
+            record_audit=False,
+        )
+    except ActiveMandateConflict as exc:
+        raise ActiveMandateExistsError(str(exc)) from exc
+    except StoreError as exc:
+        raise MandateVerificationError(str(exc)) from exc
 
 
 def list_mandates(state_dir: Path) -> list[MandateRecord]:
-    directory = mandates_dir(state_dir)
-    if not directory.exists():
-        return []
-    records = [read_mandate_file(path) for path in sorted(directory.glob("*.json"))]
-    records.sort(key=lambda rec: (rec.state.created_at, rec.terms.agent_wallet), reverse=True)
-    return records
+    try:
+        rows = GatewayStore(state_dir).list_mandates()
+    except StoreError as exc:
+        raise MandateVerificationError(str(exc)) from exc
+    return [_row_to_record(row) for row in rows]
 
 
 def latest_mandate(state_dir: Path) -> MandateRecord | None:
     """Newest non-revoked mandate, else the newest revoked one. Signature not verified."""
-    records = list_mandates(state_dir)
-    return next(
-        (rec for rec in records if rec.state.revoked_at is None),
-        records[0] if records else None,
-    )
+    try:
+        row = GatewayStore(state_dir).latest_mandate()
+    except StoreError as exc:
+        raise MandateVerificationError(str(exc)) from exc
+    return None if row is None else _row_to_record(row)
 
 
 def load_latest_mandate(state_dir: Path, *, expected_treasury: str) -> MandateRecord | None:
@@ -320,17 +285,16 @@ def mark_mandate_revoked(
     *,
     revoked_at: int | None = None,
 ) -> MandateRecord:
-    path = mandate_file_path(state_dir, agent_wallet)
-    record = read_mandate_file(path)
-    if record.state.revoked_at is not None:
-        return record
     ts = int(time.time()) if revoked_at is None else revoked_at
-    updated = MandateRecord(
-        terms=record.terms,
-        state=replace(record.state, revoked_at=ts),
-    )
-    _write_json_atomic(path, _serialize_record(updated))
-    return updated
+    try:
+        updated_row, _ = GatewayStore(state_dir).revoke_mandate(
+            normalize_address(agent_wallet),
+            revoked_at=ts,
+            record_audit=True,
+        )
+    except StoreError as exc:
+        raise MandateVerificationError(str(exc)) from exc
+    return _row_to_record(updated_row)
 
 
 def create_mandate(
@@ -345,14 +309,6 @@ def create_mandate(
     now: int | None = None,
 ) -> tuple[MandateRecord, list[MandateRecord]]:
     current_ts = int(time.time()) if now is None else now
-    existing = list_mandates(state_dir)
-    active = [rec for rec in existing if rec.state.revoked_at is None]
-    if active and not replace_existing:
-        raise ActiveMandateExistsError(
-            f"Active mandate already exists for {active[0].terms.agent_wallet}; "
-            "pass --replace to revoke it first"
-        )
-
     treasury_account = Account.from_key(treasury_private_key)
     agent_account = Account.create()
 
@@ -367,27 +323,25 @@ def create_mandate(
     )
     signature = sign_mandate(terms, treasury_private_key)
 
-    revoked_records: list[MandateRecord] = []
-    if replace_existing:
-        for old in active:
-            revoked_records.append(
-                mark_mandate_revoked(state_dir, old.terms.agent_wallet, revoked_at=current_ts)
-            )
-
-    created_at = current_ts
-    if existing:
-        max_existing = max(rec.state.created_at for rec in existing)
-        if created_at <= max_existing:
-            created_at = max_existing + 1
-
     record = MandateRecord(
         terms=terms,
         state=MandateState(
             signature=signature,
             revoked_at=None,
             agent_private_key="0x" + agent_account.key.hex(),
-            created_at=created_at,
+            created_at=current_ts,
         ),
     )
-    save_new_mandate(state_dir, record)
-    return record, revoked_records
+    try:
+        revoked_rows = GatewayStore(state_dir).save_mandate(
+            _record_to_row(record),
+            replace_existing=replace_existing,
+            revoke_active_at=current_ts,
+            record_audit=True,
+        )
+    except ActiveMandateConflict as exc:
+        raise ActiveMandateExistsError(str(exc)) from exc
+    except StoreError as exc:
+        raise MandateVerificationError(str(exc)) from exc
+
+    return record, [_row_to_record(row) for row in revoked_rows]
