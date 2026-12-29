@@ -124,7 +124,7 @@ def render_confirm_page(
   <section>
     <h1>One-time card for <span>{safe_shop}</span></h1>
     <div class="rule"></div>
-    <p class="lead">Your agent asked for this card. Approve the real total to issue.</p>
+    <p class="lead"></p>
     <div class="cards" aria-hidden="true">
       <div class="back"></div>
       <div class="mid"></div>
@@ -141,7 +141,7 @@ def render_confirm_page(
       <span class="num">01</span>
       <div>
         <strong>Find the final total</strong>
-        <p>Go to the shop's checkout and read the total, including shipping.</p>
+        <p>Go to the shop's checkout.</p>
         <a class="pill outline" href="{safe_url}" target="_blank" rel="noopener">Open {safe_shop} in a new tab</a>
       </div>
     </div>
@@ -149,7 +149,7 @@ def render_confirm_page(
       <span class="num">02</span>
       <div>
         <label for="amount">Enter that total</label>
-        <p>We filled in your agent's estimate. Replace it with the real total.</p>
+        <p>We filled in your agent's estimate.</p>
         <div class="amount">
           <span>S$</span>
           <input id="amount" name="amount" type="number" inputmode="decimal" step="0.01" min="0.01"

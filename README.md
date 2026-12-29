@@ -4,6 +4,8 @@ Mandate Gateway is an MCP stdio server that lets an AI agent shop within a spend
 
 The gateway defaults to [mock mode](#mock-mode), which tracks the budget locally and displays a simulated card. Live mode uses testnet XSGD stablecoins on the Avalanche Fuji testnet. Live card issuance is currently unavailable because the StraitsX sandbox endpoint (`card.straitsx.ai`) is offline.
 
+<img src="assets/image.png" alt="Card approval confirmation page in Edge" width="600">
+
 ## Architecture
 
 The diagram shows the flow between the four actors in [Trust model](#trust-model):
@@ -36,9 +38,9 @@ sequenceDiagram
 Four actors participate in each shopping session:
 
 - **Shopper** holds the treasury key (`WALLET_PRIVATE_KEY` in `.env`), signs EIP-712 spending mandates through the CLI, logs into the merchant site in the visible browser window, confirms the total of each card request, and handles checkout manually.
-- **Agent** is an MCP host model (such as Claude Code or Copilot CLI). Through Mandate Gateway, it can call only `search`, `product_details`, `add_to_cart`, `clear_cart`, `request_card`, `checkout`, and `status`, and never receives private keys, card numbers, CVV, card HTML, or card IDs (see [Design and security trade-offs](#design-and-security-trade-offs) for the local host boundary).
+- **Agent** is an MCP host model (such as Claude Code or Copilot CLI). Through Mandate Gateway, it can call only `search`, `product_details`, `add_to_cart`, `request_card`, `poll_card_request`, `cancel_card_request`, and `status`, and never receives private keys, card numbers, CVV, card HTML, or card IDs (see [Design and security trade-offs](#design-and-security-trade-offs) for the local host boundary).
 - **Mandate Gateway (`mandate-gateway serve`)** owns the browser profile, verifies the mandate signature against `MANDATE_GATEWAY_TREASURY`, enforces spending policy, checks unsettled payments before issuing another card, holds the disposable agent wallet key, issues the card, opens the card HTML in a blank browser tab with no external URL, and writes a hash-chained audit log.
-- **Merchant** is the shopping site. `request_card` works for any shop that the mandate lists. `search`, `product_details`, `add_to_cart`, `clear_cart`, and `checkout` support only Lazada SG. Merchant text fields such as product titles, seller names, and shipping methods are sanitized before returning to the model.
+- **Merchant** is the shopping site. `request_card` works for any shop that the mandate lists. `search`, `product_details`, and `add_to_cart` support only Lazada SG. Merchant text fields such as product titles, seller names, and shipping methods are sanitized before returning to the model.
 
 ### Key separation rules
 
@@ -126,7 +128,7 @@ Because `.mcp.json` is a workspace config, each host loads the server only after
 uv run mandate-gateway mandate create --budget 10 --per-purchase 10 --ttl-hours 4
 ```
 
-The CLI creates a disposable agent wallet, signs the mandate locally with your treasury key, and saves it under `~/.mandate-gateway/mandates/<agent_address>.json`. In `live` mode it also sweeps unspent XSGD from previously revoked wallets back to your treasury and transfers the budget to the new wallet on Fuji. If funding fails, the mandate stays saved. If a Fuji transaction returns an unknown outcome, check the transaction hash on a Fuji block explorer before retrying.
+The CLI derives a disposable agent wallet deterministically from your treasury key, signs the mandate locally, and stores it in `~/.mandate-gateway/gateway.db`. In `live` mode it sweeps unspent XSGD from revoked wallets before creating and funding the new wallet on Fuji. If funding fails, the mandate stays saved. If a Fuji transaction returns an unknown outcome, check the transaction hash on a Fuji block explorer before retrying.
 
 The mandate allows only `lazada.sg` by default. Pass `--shops` to allow other shops and their subdomains, or `--shops any` to allow every shop:
 
@@ -134,7 +136,7 @@ The mandate allows only `lazada.sg` by default. Pass `--shops` to allow other sh
 uv run mandate-gateway mandate create --budget 10 --per-purchase 10 --ttl-hours 4 --shops lazada.sg,shopee.sg
 ```
 
-Pass `--replace` to revoke an existing active mandate while keeping its key file on disk so unspent XSGD can be swept back to the treasury.
+Pass `--replace` to revoke an existing active mandate while retaining its record so unspent XSGD is swept back to the treasury. If `~/.mandate-gateway/gateway.db` is ever deleted, run `MANDATE_GATEWAY_MODE=live uv run mandate-gateway mandate recover` to scan derived wallet indices on Fuji and sweep any stranded XSGD back to your treasury.
 
 ### 2. Inspect status
 
@@ -156,21 +158,27 @@ The gateway handles the session through these tools:
 1. `search(query="roasted chestnuts", max_price_sgd=10)` searches Lazada in the visible Edge window and returns sanitized titles, SGD prices, and `product_ref` identifiers (such as `lazada:301150804:527232410`). Browser steps run at a human pace, so each tool call takes a few seconds.
 2. `product_details(product_ref=...)` opens the product page and returns shipping fees and quantity limits so the agent can compare the price with shipping before recommending an item. RedMart items do not list a fee.
 3. `add_to_cart(product_ref=..., qty=1)` opens the product page, checks quantity limits, clicks **Add to Cart**, and reads the item's row in the cart. It returns `added` (with the total cart quantity), `below_minimum` if Lazada requires a higher quantity, or `quantity_not_allowed` if the listing rejects that quantity. If the cart read fails after clicking **Add to Cart**, it returns `confirmed: false` so you can check the cart in Edge before requesting a card. If Lazada asks for a login or captcha, the tool returns `human_action_required`; sign in or complete the check in Edge, then retry `add_to_cart`.
-4. `request_card(shop="lazada.sg", amount_sgd=8)` checks the mandate and opens a confirm page in Edge pre-filled with the agent's estimate (`8`). Use the link on that page to open the shop, go to checkout, and read the final total with shipping. Enter that total and click **Approve**. The gateway verifies that the mandate has not changed, expired, or been revoked, checks that it covers the confirmed total, mints one card (S$5 to S$30), opens the card in a new tab, and returns `ready_for_human_review`. Clicking **Decline** or closing the tab issues nothing. If you take longer than 25 seconds, the tool returns `awaiting_confirmation` so the agent can call `request_card` again with the same arguments until you decide (up to 10 minutes).
+4. `request_card(shop="lazada.sg", amount_sgd=8)` checks the mandate and opens a confirm page in Edge pre-filled with the agent's estimate (`8`). Use the link on that page to open the shop, go to checkout, and read the final total with shipping. Enter that total and click **Approve**. The gateway verifies that the mandate has not changed, expired, or been revoked, checks that it covers the confirmed total, mints one card (S$5 to S$30), opens the card in a new tab, and returns `ready_for_human_review`. Clicking **Decline** or closing the tab issues nothing. If you take longer than 25 seconds, the tool returns `awaiting_confirmation` with a `request_id`; the agent calls `poll_card_request(request_id)` to keep waiting (up to 10 minutes) or `cancel_card_request(request_id)` to close the tab. Card issuance runs only inside an active `request_card` or `poll_card_request` call, so an abandoned confirmation never mints a card in the background.
 5. Review the items in the shop's checkout. Mock and testnet sandbox cards cannot pay real merchants, so the demo ends at this review.
 
 For another shop, add the item to its cart yourself and ask the agent for a card, for example "request a S$8 card for shopee.sg".
 
-`checkout(confirm_under_sgd=10)` is a Lazada-only fallback that selects agent-added items in the Lazada cart, reads the grand total from the page, and mints a card only if the total is below `confirm_under_sgd`. Prefer `request_card`.
-
-### 4. Revoke the mandate and verify the audit log
+### 4. Revoke the mandate and inspect the audit log
 
 ```bash
 uv run mandate-gateway mandate revoke
 uv run mandate-gateway audit verify
+uv run mandate-gateway audit export
 ```
 
-`mandate revoke` records the revocation in `~/.mandate-gateway/audit.jsonl`. In `live` mode it also sweeps unspent XSGD from revoked wallets back to the treasury.
+`mandate revoke` records the revocation in `~/.mandate-gateway/gateway.db`. In `live` mode it also sweeps unspent XSGD from revoked wallets back to the treasury. `audit export` prints the audit log as JSONL to stdout.
+
+If a live payment times out and later settles on-chain without delivering a card, future card requests are blocked until you inspect the pending nonce and clear it:
+
+```bash
+MANDATE_GATEWAY_MODE=live uv run mandate-gateway payment pending
+MANDATE_GATEWAY_MODE=live uv run mandate-gateway payment resolve <nonce> --reason "verified on Fuji"
+```
 
 ## Mock mode
 
@@ -180,9 +188,9 @@ Both the CLI and MCP server default to `mock` mode. To switch to `live` mode, se
 MANDATE_GATEWAY_MODE=live uv run mandate-gateway status
 ```
 
-`probe` requires `live` mode.
+`probe` and `mandate recover` require `live` mode.
 
-In `mock` mode, the gateway computes remaining balance from the mandate budget minus `card_issued` entries in `audit.jsonl`, and displays a simulated card (`DEMO MOCK CARD`) in Edge. Each issued mock card deducts its full amount even if you never use it. No funds move on Fuji, while search and cart actions still use the live merchant site.
+In `mock` mode, the gateway computes remaining balance from the mandate budget minus issued payments in `~/.mandate-gateway/gateway.db`, and displays a simulated card (`DEMO MOCK CARD`) in Edge. Each issued mock card deducts its full amount even if you never use it. No funds move on Fuji, while search and cart actions still use the live merchant site.
 
 ## Verification commands
 
@@ -212,21 +220,20 @@ Hardening this boundary is not built into the current stdio server. Locally, it 
 
 ### Disposable wallet keys on disk
 
-Each mandate generates a random externally owned account (EOA) and stores `agent_private_key` in `~/.mandate-gateway/mandates/<address>.json`. Separating spending funds from the treasury wallet caps on-chain exposure at the mandate budget.
+Each mandate derives a deterministic externally owned account (EOA) from `WALLET_PRIVATE_KEY` and a sequential index via HKDF-SHA256, and stores `agent_private_key` in `~/.mandate-gateway/gateway.db`. Separating spending funds from the treasury wallet caps on-chain exposure at the mandate budget.
 
-If that file is deleted, any unspent XSGD on Fuji is stranded because sweeping uses `agent_private_key` to sign an EIP-3009 transfer back to the treasury. Neither `mandate revoke` nor `mandate create --replace` can recover funds once the key file is gone, and any local process that reads the file can spend the remaining XSGD directly. A future hardening option is deriving disposable keys deterministically from the treasury key and mandate nonce so lost gateway files cannot strand funds.
+Because keys are derived deterministically, deleting `gateway.db` does not strand XSGD on Fuji: `mandate-gateway mandate recover` recalculates derived addresses and sweeps any remaining XSGD back to the treasury. Confidentiality remains a local risk: any process that can read `gateway.db` can spend the remaining XSGD in a funded disposable wallet directly.
 
-### Local hash-chained audit log
+### Local SQLite database and hash-chained audit log
 
-Both modes append events to `~/.mandate-gateway/audit.jsonl`, and `live` mode relies on it for crash recovery as well as history. Fuji records only token transfers and StraitsX sees only card amounts; neither records shop requests or policy decisions. Before sending a signed EIP-3009 transfer to StraitsX, the gateway logs the payment nonce in `audit.jsonl`. After a crash or timeout, it checks on Fuji whether that nonce was used and blocks another card until the payment settles or expires.
+Mandates, EIP-3009 payment nonces, mock balances, and the hash-chained audit table live together in `~/.mandate-gateway/gateway.db` (SQLite WAL mode) so state updates and audit entries commit atomically across CLI and server processes. Live mode relies on the `payments` table for crash recovery: before sending a signed EIP-3009 transfer to StraitsX, the gateway records the nonce, and after a crash or timeout it checks on Fuji whether that nonce was used before allowing another card.
 
-Because the SHA-256 hash chain lives on local disk with no external anchor, a process with write access can delete `audit.jsonl` (which verifies as zero entries) or rewrite past entries and recompute every hash. In `live` mode, tampering cannot raise the on-chain XSGD budget or alter the signed mandate, though it can erase history and bypass that unsettled-payment block. In `mock` mode, a local writer can reset the balance by editing `card_issued` entries. Tamper-evident history would require shipping audit events to an external append-only store.
+Because the SHA-256 hash chain lives on local disk with no external anchor, a process with write access can delete `gateway.db` (which verifies as zero entries) or rewrite rows and recompute every hash. In `live` mode, tampering cannot raise the on-chain XSGD budget or alter the signed mandate, though it can erase history and clear unsettled-payment blocks. In `mock` mode, editing the `payments` table resets the local balance. Tamper-evident history would require shipping audit events to an external append-only store.
 
 ## Limitations
 
 - StraitsX sandbox cards are issued on Avalanche Fuji testnet and cannot pay real merchants.
 - The gateway opens a visible browser window rather than running headless, to reduce bot detection.
 - `request_card` does not see the cart. The shopper is the only check on which items are bought.
-- The Lazada cart and total selectors used by `checkout` have not been verified on a signed-in account.
 
 (Submission for StraitsX Hackathon)
