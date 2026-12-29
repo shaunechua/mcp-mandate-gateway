@@ -12,11 +12,6 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
-from mandate_gateway.permissions import (
-    ensure_private_dir,
-    restrict_path_to_current_user,
-)
-
 DB_FILENAME = "gateway.db"
 GENESIS_HASH = "0" * 64
 _SQLITE_TIMEOUT_S = 30.0
@@ -105,8 +100,7 @@ def compute_entry_hash(
 
 
 def connect_sqlite(path: Path) -> sqlite3.Connection:
-    existed = path.exists()
-    ensure_private_dir(path.parent)
+    path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(path, timeout=_SQLITE_TIMEOUT_S, isolation_level=None)
     conn.row_factory = sqlite3.Row
     try:
@@ -114,12 +108,6 @@ def connect_sqlite(path: Path) -> sqlite3.Connection:
         conn.execute("PRAGMA journal_mode = WAL")
         conn.execute("PRAGMA synchronous = FULL")
         conn.execute("PRAGMA foreign_keys = ON")
-        if not existed:
-            restrict_path_to_current_user(path, is_dir=False)
-            for suffix in ("-wal", "-shm"):
-                sidecar = path.with_name(path.name + suffix)
-                if sidecar.exists():
-                    restrict_path_to_current_user(sidecar, is_dir=False)
     except Exception:
         conn.close()
         raise

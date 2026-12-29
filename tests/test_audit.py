@@ -3,17 +3,13 @@
 from __future__ import annotations
 
 import json
-import os
 import sqlite3
-import stat
-import sys
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
 
 import pytest
 
-from mandate_gateway import permissions
 from mandate_gateway.audit import AuditBroken, AuditLog, AuditValid
 
 
@@ -84,21 +80,3 @@ def test_audit_verify_reports_corrupt_database(tmp_path: Path) -> None:
     result = log.verify()
     assert isinstance(result, AuditBroken)
     assert result.line == 1
-
-
-def test_database_permissions_restrict_access_to_current_user(tmp_path: Path) -> None:
-    state_dir = tmp_path / "private-state"
-    log = AuditLog.in_state_dir(state_dir)
-    log.append("perm_check", ok=True)
-
-    if sys.platform == "win32":
-        sid = permissions._current_user_sid()
-        db_sddl = permissions.read_windows_dacl_sddl(log.path)
-        dir_sddl = permissions.read_windows_dacl_sddl(state_dir)
-        assert db_sddl.startswith("D:P") and db_sddl.endswith(f"(A;;FA;;;{sid})")
-        assert db_sddl.count("(") == 1
-        assert dir_sddl.startswith("D:P") and dir_sddl.endswith(f"(A;OICI;FA;;;{sid})")
-        assert dir_sddl.count("(") == 1
-    else:
-        assert stat.S_IMODE(os.stat(state_dir).st_mode) == 0o700
-        assert stat.S_IMODE(os.stat(log.path).st_mode) == 0o600
