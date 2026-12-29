@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
-from pathlib import Path
+from importlib import resources
 
-_ASSETS_DIR = Path(__file__).resolve().parents[2] / "assets"
-LOGO_SVG = (_ASSETS_DIR / "straitsx-logo.svg").read_text(encoding="utf-8")
+LOGO_SVG = (
+    resources.files("mandate_gateway")
+    .joinpath("assets", "straitsx-logo.svg")
+    .read_text(encoding="utf-8")
+)
 
 BRAND_CSS = """
   :root {
