@@ -34,7 +34,9 @@ SERVER_INSTRUCTIONS = (
     "for online shopping, plus Lazada SG search and cart helpers. "
     "Use request_card to pay on any allowed shop, including Lazada: it opens a confirmation tab "
     "in the gateway's browser so the human can verify the real checkout total before a card is "
-    "minted. "
+    "minted. If request_card returns 'awaiting_confirmation' with a request_id, call "
+    "poll_card_request(request_id) to wait for the human's decision or "
+    "cancel_card_request(request_id) to cancel it. "
     "Before recommending Lazada items, call product_details on each one and tell the human the "
     "price plus shipping. If add_to_cart returns 'below_minimum', tell the human the minimum before "
     "requesting a card. "
@@ -107,7 +109,7 @@ def create_server(
         try:
             yield
         finally:
-            await active_browser.close()
+            await gateway.close()
 
     server: MCPServer[None] = MCPServer(
         name="mandate-gateway",
@@ -142,12 +144,28 @@ def create_server(
 
     @server.tool()
     async def request_card(shop: str, amount_sgd: float) -> dict[str, Any]:
-        """Request a one-time payment card for any allowed shop, including Lazada. Accepts a shop hostname or http(s) URL and the expected SGD total. Opens a confirmation tab in the human's browser to confirm the real checkout total before minting a card; if status is 'awaiting_confirmation', call again with the same arguments."""
+        """Request a one-time payment card for any allowed shop, including Lazada. Accepts a shop hostname or http(s) URL and the expected SGD total. Opens a confirmation tab in the human's browser to confirm the real checkout total before minting a card. If status is 'awaiting_confirmation', call poll_card_request with the returned request_id."""
         parsed_shop = parse_shop_host(shop)
         amount = sgd_to_cents(amount_sgd)
         if int(amount) <= 0:
             raise ValueError("amount_sgd must be positive")
         return await gateway.request_card(parsed_shop, amount)
+
+    @server.tool()
+    async def poll_card_request(request_id: str) -> dict[str, Any]:
+        """Wait for the human's decision on a pending card request returned as 'awaiting_confirmation'."""
+        cleaned = request_id.strip()
+        if not cleaned:
+            raise ValueError("request_id must be non-empty")
+        return await gateway.poll_card_request(cleaned)
+
+    @server.tool()
+    async def cancel_card_request(request_id: str) -> dict[str, Any]:
+        """Cancel a pending card confirmation request and close its browser confirmation tab."""
+        cleaned = request_id.strip()
+        if not cleaned:
+            raise ValueError("request_id must be non-empty")
+        return await gateway.cancel_card_request(cleaned)
 
     @server.tool()
     def status() -> dict[str, Any]:

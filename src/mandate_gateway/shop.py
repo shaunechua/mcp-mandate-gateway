@@ -5,8 +5,10 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
+import secrets
 import time
 from collections.abc import Callable, Mapping
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -56,9 +58,12 @@ logger = logging.getLogger(__name__)
 
 @dataclass(frozen=True)
 class _PendingCardRequest:
+    request_id: str
     shop: ShopHost
     amount: Cents
-    task: asyncio.Task[dict[str, Any]]
+    expected_wallet: str
+    answer_task: asyncio.Task[str | None]
+    expires_at: int
 
 
 class Shop:
@@ -535,32 +540,57 @@ class Shop:
             return issued_or_error
         return issued_or_error, card_amount
 
-    async def request_card(self, shop: ShopHost, amount: Cents) -> dict[str, Any]:
+    async def close(self) -> None:
+        pending = self._pending_card_request
+        self._pending_card_request = None
+        if pending is not None and not pending.answer_task.done():
+            pending.answer_task.cancel()
+            with suppress(asyncio.CancelledError, Exception):
+                await pending.answer_task
+        await self._browser.close()
+
+    async def _expire_stale_pending(self, now: int) -> None:
         pending = self._pending_card_request
         if pending is None:
-            task = asyncio.create_task(self._run_card_request(shop, amount))
-            pending = _PendingCardRequest(shop=shop, amount=amount, task=task)
-            self._pending_card_request = pending
+            return
+        timed_out = False
+        if pending.answer_task.done() and not pending.answer_task.cancelled():
+            exc = pending.answer_task.exception()
+            if isinstance(exc, TimeoutError):
+                timed_out = True
+        if now >= pending.expires_at or timed_out:
+            self._pending_card_request = None
+            if not pending.answer_task.done():
+                pending.answer_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await pending.answer_task
+            self._audit.append(
+                "card_request_expired",
+                request_id=pending.request_id,
+                merchant=pending.shop,
+                agent_wallet=pending.expected_wallet,
+                requested_cents=int(pending.amount),
+            )
 
-        done, _ = await asyncio.wait({pending.task}, timeout=self._confirm_poll_s)
-        if pending.task not in done:
+    async def request_card(self, shop: ShopHost, amount: Cents) -> dict[str, Any]:
+        now = self._clock()
+        await self._expire_stale_pending(now)
+
+        pending = self._pending_card_request
+        if pending is not None:
             return {
-                "status": "awaiting_confirmation",
+                "status": "conflict",
+                "request_id": pending.request_id,
                 "shop": pending.shop,
                 "amount_sgd": format_sgd(pending.amount),
                 "message": (
-                    f"Waiting for the human to confirm the total for {pending.shop} in the browser. "
-                    f"Call request_card again with shop={pending.shop!r} and "
-                    f"amount_sgd={format_sgd(pending.amount)} to wait for the decision."
+                    f"Card request {pending.request_id} for {pending.shop} "
+                    f"(S${format_sgd(pending.amount)}) is already awaiting confirmation. "
+                    f"Call poll_card_request(request_id={pending.request_id!r}) to wait for it "
+                    f"or cancel_card_request(request_id={pending.request_id!r}) to cancel it."
                 ),
             }
 
-        if self._pending_card_request is pending:
-            self._pending_card_request = None
-        return pending.task.result()
-
-    async def _run_card_request(self, shop: ShopHost, amount: Cents) -> dict[str, Any]:
-        now = self._clock()
         gate = self._load_usable_mandate(
             now=now,
             merchant=shop,
@@ -595,8 +625,10 @@ class Shop:
                 "message": decision.message,
             }
 
+        request_id = f"req_{secrets.token_hex(8)}"
         self._audit.append(
             "card_requested",
+            request_id=request_id,
             merchant=shop,
             agent_wallet=record.terms.agent_wallet,
             requested_cents=int(amount),
@@ -607,32 +639,145 @@ class Shop:
             per_purchase_cap=record.terms.per_purchase_cap,
             balance=balance,
         )
+        answer_task = asyncio.create_task(
+            self._browser.ask_amount(confirm_html, timeout_s=CONFIRM_TIMEOUT_S)
+        )
+        pending = _PendingCardRequest(
+            request_id=request_id,
+            shop=shop,
+            amount=amount,
+            expected_wallet=record.terms.agent_wallet,
+            answer_task=answer_task,
+            expires_at=now + int(CONFIRM_TIMEOUT_S),
+        )
+        self._pending_card_request = pending
+        return await self._await_pending_request(pending)
+
+    async def poll_card_request(self, request_id: str) -> dict[str, Any]:
+        pending = self._pending_card_request
+        if pending is None or pending.request_id != request_id:
+            return {
+                "status": "error",
+                "code": "unknown_request_id",
+                "request_id": request_id,
+                "message": f"No active card confirmation found for request_id {request_id!r}.",
+            }
+        return await self._await_pending_request(pending)
+
+    async def cancel_card_request(self, request_id: str) -> dict[str, Any]:
+        pending = self._pending_card_request
+        if pending is None or pending.request_id != request_id:
+            return {
+                "status": "error",
+                "code": "unknown_request_id",
+                "request_id": request_id,
+                "message": f"No active card confirmation found for request_id {request_id!r}.",
+            }
+        self._pending_card_request = None
+        if not pending.answer_task.done():
+            pending.answer_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await pending.answer_task
+        self._audit.append(
+            "card_request_cancelled",
+            request_id=pending.request_id,
+            merchant=pending.shop,
+            agent_wallet=pending.expected_wallet,
+            requested_cents=int(pending.amount),
+        )
+        return {
+            "status": "cancelled",
+            "request_id": pending.request_id,
+            "shop": pending.shop,
+            "message": f"Cancelled card request {pending.request_id} for {pending.shop}.",
+        }
+
+    async def _await_pending_request(self, pending: _PendingCardRequest) -> dict[str, Any]:
+        done, _ = await asyncio.wait({pending.answer_task}, timeout=self._confirm_poll_s)
+        if pending.answer_task not in done:
+            if self._clock() >= pending.expires_at and self._pending_card_request is pending:
+                await self._expire_stale_pending(self._clock())
+                return {
+                    "status": "expired",
+                    "request_id": pending.request_id,
+                    "shop": pending.shop,
+                    "message": f"Card confirmation for {pending.shop} expired before the human responded.",
+                }
+            return {
+                "status": "awaiting_confirmation",
+                "request_id": pending.request_id,
+                "shop": pending.shop,
+                "amount_sgd": format_sgd(pending.amount),
+                "message": (
+                    f"Waiting for the human to confirm the total for {pending.shop} in the browser. "
+                    f"Call poll_card_request(request_id={pending.request_id!r}) to wait for the decision "
+                    f"or cancel_card_request(request_id={pending.request_id!r}) to cancel it."
+                ),
+            }
+
+        # Claim the completed confirmation atomically so concurrent polls cannot double-issue.
+        if self._pending_card_request is not pending:
+            return {
+                "status": "error",
+                "code": "unknown_request_id",
+                "request_id": pending.request_id,
+                "message": f"Card request {pending.request_id!r} was already completed or cancelled.",
+            }
+        self._pending_card_request = None
+
+        if pending.answer_task.cancelled():
+            return {
+                "status": "cancelled",
+                "request_id": pending.request_id,
+                "shop": pending.shop,
+                "message": f"Card request {pending.request_id} for {pending.shop} was cancelled.",
+            }
+
         try:
-            raw_answer = await self._browser.ask_amount(confirm_html, timeout_s=CONFIRM_TIMEOUT_S)
+            raw_answer = pending.answer_task.result()
         except TimeoutError:
             self._audit.append(
                 "card_request_expired",
-                merchant=shop,
-                agent_wallet=record.terms.agent_wallet,
-                requested_cents=int(amount),
+                request_id=pending.request_id,
+                merchant=pending.shop,
+                agent_wallet=pending.expected_wallet,
+                requested_cents=int(pending.amount),
             )
             return {
                 "status": "expired",
-                "shop": shop,
-                "message": f"Card confirmation for {shop} expired before the human responded.",
+                "request_id": pending.request_id,
+                "shop": pending.shop,
+                "message": f"Card confirmation for {pending.shop} expired before the human responded.",
+            }
+
+        if self._clock() >= pending.expires_at:
+            self._audit.append(
+                "card_request_expired",
+                request_id=pending.request_id,
+                merchant=pending.shop,
+                agent_wallet=pending.expected_wallet,
+                requested_cents=int(pending.amount),
+            )
+            return {
+                "status": "expired",
+                "request_id": pending.request_id,
+                "shop": pending.shop,
+                "message": f"Card confirmation for {pending.shop} expired before it was collected.",
             }
 
         if raw_answer is None:
             self._audit.append(
                 "card_request_declined",
-                merchant=shop,
-                agent_wallet=record.terms.agent_wallet,
-                requested_cents=int(amount),
+                request_id=pending.request_id,
+                merchant=pending.shop,
+                agent_wallet=pending.expected_wallet,
+                requested_cents=int(pending.amount),
             )
             return {
                 "status": "declined",
-                "shop": shop,
-                "message": f"Human declined the card request for {shop}.",
+                "request_id": pending.request_id,
+                "shop": pending.shop,
+                "message": f"Human declined the card request for {pending.shop}.",
             }
 
         try:
@@ -640,37 +785,40 @@ class Shop:
         except ValueError:
             self._audit.append(
                 "card_request_denied",
-                merchant=shop,
-                agent_wallet=record.terms.agent_wallet,
+                request_id=pending.request_id,
+                merchant=pending.shop,
+                agent_wallet=pending.expected_wallet,
                 code="invalid_amount",
-                requested_cents=int(amount),
+                requested_cents=int(pending.amount),
             )
             return {
                 "status": "denied",
-                "shop": shop,
+                "request_id": pending.request_id,
+                "shop": pending.shop,
                 "code": "invalid_amount",
                 "message": f"Confirmed amount {raw_answer!r} is not a valid SGD amount.",
             }
 
         async with self._issuance_lock:
             outcome = await self._authorize_and_issue(
-                expected_wallet=record.terms.agent_wallet,
-                shop=shop,
+                expected_wallet=pending.expected_wallet,
+                shop=pending.shop,
                 total=confirmed,
-                requested=amount,
+                requested=pending.amount,
             )
             if isinstance(outcome, dict):
-                return {**outcome, "shop": shop}
+                return {**outcome, "request_id": pending.request_id, "shop": pending.shop}
             issued, card_amount = outcome
 
             return {
                 "status": "ready_for_human_review",
-                "shop": shop,
+                "request_id": pending.request_id,
+                "shop": pending.shop,
                 "total_sgd": format_sgd(confirmed),
                 "card_amount_sgd": format_sgd(card_amount),
                 "settlement_tx": issued.settlement_tx,
                 "message": (
-                    f"The one-time card for {shop} is shown in a browser tab. "
+                    f"The one-time card for {pending.shop} is shown in a browser tab. "
                     "Type the card details into the shop's checkout and place the order manually."
                 ),
             }

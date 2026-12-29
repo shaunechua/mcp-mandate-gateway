@@ -150,6 +150,7 @@ def _setup_mandate(
     tmp_path: Path,
     *,
     merchants: frozenset[ShopHost] = frozenset({ShopHost("lazada.sg")}),
+    expires_at: int = NOW + 3600,
 ) -> tuple[str, str]:
     treasury = Account.create()
     record, _ = create_mandate(
@@ -157,7 +158,7 @@ def _setup_mandate(
         treasury_private_key=treasury.key.hex(),
         budget=Cents(2000),
         per_purchase_cap=Cents(1500),
-        expires_at=NOW + 3600,
+        expires_at=expires_at,
         merchants=merchants,
         now=NOW,
     )
@@ -422,6 +423,8 @@ def test_serve_environment_guard_and_mcp_tool_registration(tmp_path: Path) -> No
         "product_details",
         "add_to_cart",
         "request_card",
+        "poll_card_request",
+        "cancel_card_request",
         "status",
     }
 
@@ -694,7 +697,7 @@ def test_request_card_denies_when_mandate_revoked_while_human_deciding(tmp_path:
     assert browser.shown_cards == []
 
 
-def test_request_card_slow_human_returns_awaiting_then_delivers_one_outcome(
+def test_request_card_slow_human_conflicts_without_background_minting_and_polls_by_id(
     tmp_path: Path,
 ) -> None:
     async def run() -> None:
@@ -719,20 +722,31 @@ def test_request_card_slow_human_returns_awaiting_then_delivers_one_outcome(
 
         first = await shop.request_card(ShopHost("lazada.sg"), Cents(800))
         assert first["status"] == "awaiting_confirmation"
+        request_id = first["request_id"]
+        assert request_id.startswith("req_")
         assert first["shop"] == "lazada.sg"
         assert first["amount_sgd"] == "8.00"
         assert len(browser.confirm_pages) == 1
         assert issuer.issued_cards == []
 
-        different = await shop.request_card(ShopHost("shopee.sg"), Cents(600))
-        assert different["status"] == "awaiting_confirmation"
-        assert different["shop"] == "lazada.sg"
-        assert different["amount_sgd"] == "8.00"
+        conflict = await shop.request_card(ShopHost("shopee.sg"), Cents(600))
+        assert conflict["status"] == "conflict"
+        assert conflict["request_id"] == request_id
+        assert conflict["shop"] == "lazada.sg"
         assert len(browser.confirm_pages) == 1
 
+        wrong_id = await shop.poll_card_request("req_wrong")
+        assert wrong_id["status"] == "error"
+        assert wrong_id["code"] == "unknown_request_id"
+
+        # Human approves while no tool call is awaiting: no card is minted in the background.
         release.set()
-        second = await shop.request_card(ShopHost("lazada.sg"), Cents(800))
+        await asyncio.sleep(0)
+        assert issuer.issued_cards == []
+
+        second = await shop.poll_card_request(request_id)
         assert second["status"] == "ready_for_human_review"
+        assert second["request_id"] == request_id
         assert second["shop"] == "lazada.sg"
         assert second["total_sgd"] == "9.25"
         assert second["card_amount_sgd"] == "10.00"
@@ -740,16 +754,109 @@ def test_request_card_slow_human_returns_awaiting_then_delivers_one_outcome(
         assert len(issuer.issued_cards) == 1
         assert len(browser.shown_cards) == 1
 
+        already_done = await shop.poll_card_request(request_id)
+        assert already_done["status"] == "error"
+        assert already_done["code"] == "unknown_request_id"
+
+    asyncio.run(run())
+
+
+def test_cancel_card_request_cancels_confirm_tab_and_unblocks_new_requests(tmp_path: Path) -> None:
+    async def run() -> None:
+        treasury_addr, _ = _setup_mandate(tmp_path)
+        cancelled = False
+
+        async def blocking_confirm(_html: str, _timeout: float) -> str:
+            nonlocal cancelled
+            try:
+                await asyncio.Future()
+            except asyncio.CancelledError:
+                cancelled = True
+                raise
+            return "8.00"
+
+        browser = FakeBrowser(blocking_confirm)
+        issuer = CountingMockIssuer()
+        shop = Shop(
+            state_dir=tmp_path,
+            treasury_address=treasury_addr,
+            browser=browser,
+            chain=FakeChain(balance=Cents(2000)),
+            issuer=issuer,
+            clock=lambda: NOW,
+            confirm_poll_s=0.02,
+        )
+
+        first = await shop.request_card(ShopHost("lazada.sg"), Cents(800))
+        assert first["status"] == "awaiting_confirmation"
+        request_id = first["request_id"]
+
+        wrong = await shop.cancel_card_request("req_other")
+        assert wrong["status"] == "error"
+        assert wrong["code"] == "unknown_request_id"
+
+        result = await shop.cancel_card_request(request_id)
+        assert result["status"] == "cancelled"
+        assert result["request_id"] == request_id
+        assert cancelled is True
+        assert issuer.issued_cards == []
+
+        # New request succeeds after cancellation.
+        second = await shop.request_card(ShopHost("lazada.sg"), Cents(700))
+        assert second["status"] == "awaiting_confirmation"
+        assert second["request_id"] != request_id
+        await shop.close()
+
+    asyncio.run(run())
+
+
+def test_abandoned_approval_expires_without_minting_when_never_polled(tmp_path: Path) -> None:
+    async def run() -> None:
+        treasury_addr, _ = _setup_mandate(tmp_path)
+        current_time = NOW
+        release = asyncio.Event()
+
+        async def approve_later(_html: str, _timeout: float) -> str:
+            await release.wait()
+            return "8.00"
+
+        browser = FakeBrowser(approve_later)
+        issuer = CountingMockIssuer()
+        shop = Shop(
+            state_dir=tmp_path,
+            treasury_address=treasury_addr,
+            browser=browser,
+            chain=FakeChain(balance=Cents(2000)),
+            issuer=issuer,
+            clock=lambda: current_time,
+            confirm_poll_s=0.02,
+        )
+
+        first = await shop.request_card(ShopHost("lazada.sg"), Cents(800))
+        assert first["status"] == "awaiting_confirmation"
+        request_id = first["request_id"]
+
+        release.set()
+        await asyncio.sleep(0)
+        assert issuer.issued_cards == []
+
+        # Advance past confirmation expiry before anyone polls.
+        current_time = NOW + 601
+        expired = await shop.poll_card_request(request_id)
+        assert expired["status"] == "expired"
+        assert expired["request_id"] == request_id
+        assert issuer.issued_cards == []
+
     asyncio.run(run())
 
 
 def test_request_card_denies_when_mandate_expires_while_human_deciding(tmp_path: Path) -> None:
-    treasury_addr, _ = _setup_mandate(tmp_path)
+    treasury_addr, _ = _setup_mandate(tmp_path, expires_at=NOW + 60)
     current_time = NOW
 
     async def slow_approve(_html: str, _timeout: float) -> str:
         nonlocal current_time
-        current_time = NOW + 3600
+        current_time = NOW + 65
         return "8.00"
 
     browser = FakeBrowser(slow_approve)
