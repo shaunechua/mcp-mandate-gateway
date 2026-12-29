@@ -45,7 +45,7 @@ from mandate_gateway.mandate import (
     normalize_address,
 )
 from mandate_gateway.server import run_stdio_server
-from mandate_gateway.store import StoreError
+from mandate_gateway.store import GatewayStore, StoreError
 from mandate_gateway.straitsx import CardIssueFailed, probe_card_api
 
 
@@ -119,6 +119,24 @@ def _cmd_mandate_create(args: argparse.Namespace) -> int:
         raise ValueError("--ttl-hours must be positive")
     now = int(time.time())
     expires_at = now + int(args.ttl_hours * 3600)
+    replace_existing = bool(args.replace)
+
+    existing_active = [rec for rec in list_mandates(state_dir) if rec.state.revoked_at is None]
+    if existing_active and not replace_existing:
+        raise ActiveMandateExistsError(
+            f"Active mandate already exists for {existing_active[0].terms.agent_wallet}; "
+            "pass --replace to revoke it first"
+        )
+
+    audit = AuditLog.in_state_dir(state_dir)
+    fuji: FujiClient | None = None
+    if mode == "live":
+        fuji = FujiClient()
+        if replace_existing:
+            for old in existing_active:
+                mark_mandate_revoked(state_dir, old.terms.agent_wallet, revoked_at=now)
+        for failure in _sweep_revoked_wallets(state_dir, treasury_key, fuji, audit):
+            print(f"WARNING: {failure}", file=sys.stderr)
 
     record, _revoked = create_mandate(
         state_dir,
@@ -127,11 +145,9 @@ def _cmd_mandate_create(args: argparse.Namespace) -> int:
         per_purchase_cap=per_purchase,
         expires_at=expires_at,
         merchants=shops,
-        replace_existing=bool(args.replace),
+        replace_existing=replace_existing,
         now=now,
     )
-
-    audit = AuditLog.in_state_dir(state_dir)
 
     print(f"Mandate created for agent wallet: {record.terms.agent_wallet}")
     print(f"Treasury anchor: {record.terms.treasury}")
@@ -139,13 +155,10 @@ def _cmd_mandate_create(args: argparse.Namespace) -> int:
     print(f"Budget: S${format_sgd(record.terms.budget)} | Per-purchase cap: S${format_sgd(record.terms.per_purchase_cap)}")
     print(f"Expires at (unix): {record.terms.expires_at}")
 
-    if mode == "mock":
+    if fuji is None:
         print("Mock mode: skipped Fuji funding; balance is tracked locally.")
         return 0
 
-    fuji = FujiClient()
-    for failure in _sweep_revoked_wallets(state_dir, treasury_key, fuji, audit):
-        print(f"WARNING: {failure}", file=sys.stderr)
     try:
         tx_hash = fuji.transfer_xsgd(treasury_key, record.terms.agent_wallet, record.terms.budget)
     except FujiError as exc:
@@ -380,6 +393,72 @@ def _cmd_audit_export(_args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_payment_pending(_args: argparse.Namespace) -> int:
+    mode = resolve_gateway_mode()
+    state_dir = resolve_state_dir()
+    pending = GatewayStore(state_dir).unsettled_payments()
+    fuji = FujiClient() if mode == "live" else None
+
+    rows: list[dict[str, Any]] = []
+    for item in pending:
+        entry: dict[str, Any] = {
+            "nonce": item.nonce,
+            "agent_wallet": item.agent_wallet,
+            "merchant": item.merchant,
+            "card_amount_sgd": format_sgd(item.card_amount),
+            "valid_before": item.valid_before,
+            "status": item.status,
+            "error": item.error,
+        }
+        if fuji is not None:
+            try:
+                entry["onchain_authorization_used"] = fuji.authorization_used(
+                    item.agent_wallet, item.nonce
+                )
+            except FujiError as exc:
+                entry["onchain_lookup_error"] = str(exc)
+        rows.append(entry)
+
+    print(json.dumps(rows, indent=2))
+    return 0
+
+
+def _cmd_payment_resolve(args: argparse.Namespace) -> int:
+    mode = resolve_gateway_mode()
+    reason = str(args.reason).strip()
+    if not reason:
+        raise ValueError("--reason must be non-empty")
+
+    state_dir = resolve_state_dir()
+    store = GatewayStore(state_dir)
+    payment = store.get_payment(args.nonce)
+    if payment is None:
+        raise ValueError(f"Payment nonce not found: {args.nonce}")
+    if payment.status not in ("signed", "unknown"):
+        raise ValueError(
+            f"Payment {payment.nonce} is already in terminal status {payment.status!r}"
+        )
+
+    now = int(time.time())
+    if mode == "live" and now <= payment.valid_before:
+        used = FujiClient().authorization_used(payment.agent_wallet, payment.nonce)
+        if not used:
+            raise RuntimeError(
+                f"Payment {payment.nonce} is still valid until unix timestamp {payment.valid_before} "
+                "and has not settled on Fuji yet. Wait until expiry before resolving so StraitsX "
+                "cannot settle it after clearing."
+            )
+
+    store.record_payment_cleared(
+        agent_wallet=payment.agent_wallet,
+        nonce=payment.nonce,
+        reason=f"operator_resolved: {reason}",
+        now=now,
+    )
+    print(f"Resolved payment {payment.nonce} for {payment.agent_wallet}.")
+    return 0
+
+
 def _cmd_probe(_args: argparse.Namespace) -> int:
     mode = resolve_gateway_mode()
     if mode != "live":
@@ -507,6 +586,22 @@ def build_parser() -> argparse.ArgumentParser:
         "export", help="Export the audit log as JSONL to stdout."
     ).set_defaults(func=_cmd_audit_export)
 
+    payment_parser = sub.add_parser(
+        "payment", help="Inspect or resolve unsettled EIP-3009 payment authorizations."
+    )
+    payment_sub = payment_parser.add_subparsers(dest="payment_command", required=True)
+    payment_sub.add_parser(
+        "pending", help="List unsettled payments blocking card issuance."
+    ).set_defaults(func=_cmd_payment_pending)
+    resolve_parser = payment_sub.add_parser(
+        "resolve", help="Clear an unsettled payment after operator review."
+    )
+    resolve_parser.add_argument("nonce", help="32-byte hex EIP-3009 payment nonce.")
+    resolve_parser.add_argument(
+        "--reason", required=True, help="Operator note recorded in the audit log."
+    )
+    resolve_parser.set_defaults(func=_cmd_payment_resolve)
+
     sub.add_parser(
         "probe",
         help="Fetch an unsigned 402 challenge from StraitsX cardapi and print Fuji balances (live mode only).",
@@ -529,6 +624,7 @@ def main(argv: list[str] | None = None) -> int:
     except (
         ActiveMandateExistsError,
         CardIssueFailed,
+        FujiError,
         MandateVerificationError,
         StoreError,
         ValueError,

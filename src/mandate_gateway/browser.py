@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 
 from playwright.async_api import BrowserContext, Page, Playwright, async_playwright
+from playwright.async_api import Error as PlaywrightError
 
 from mandate_gateway.domain import MerchantId
 
@@ -115,12 +116,20 @@ class BrowserSession:
                     logger.exception("Could not close the confirmation tab")
 
     async def show_card(self, card_html: str) -> None:
-        context = await self._ensure_context()
-        tab = await context.new_page()
-        self._reserved_pages.add(tab)
-        tab.on("close", lambda _p: self._reserved_pages.discard(tab))
-        await tab.set_content(card_html, wait_until="domcontentloaded")
-        await tab.bring_to_front()
+        for attempt in range(2):
+            try:
+                context = await self._ensure_context()
+                tab = await context.new_page()
+                self._reserved_pages.add(tab)
+                tab.on("close", lambda _p, page=tab: self._reserved_pages.discard(page))
+                await tab.set_content(card_html, wait_until="domcontentloaded")
+                await tab.bring_to_front()
+                return
+            except PlaywrightError:
+                if attempt == 1:
+                    raise
+                logger.warning("Browser context failed during show_card; relaunching browser")
+                await self.close()
 
     async def close(self) -> None:
         async with self._launch_lock:

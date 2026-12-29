@@ -821,3 +821,50 @@ def test_request_card_denies_when_mandate_replaced_while_human_deciding(tmp_path
     ]
     assert entries[-1].data["agent_wallet"] == first_record.terms.agent_wallet
     assert entries[-1].data["code"] == "mandate_changed"
+
+
+def test_request_card_saves_fallback_card_html_when_browser_display_fails(tmp_path: Path) -> None:
+    treasury_addr, _ = _setup_mandate(tmp_path)
+
+    async def approve(_html: str, _timeout: float) -> str:
+        return "8.00"
+
+    class CrashingDisplayBrowser(FakeBrowser):
+        async def show_card(self, card_html: str) -> None:
+            raise RuntimeError("browser crashed")
+
+    issuer = CountingMockIssuer()
+    shop = Shop(
+        state_dir=tmp_path,
+        treasury_address=treasury_addr,
+        browser=CrashingDisplayBrowser(approve),
+        chain=FakeChain(balance=Cents(2000)),
+        issuer=issuer,
+        clock=lambda: NOW,
+    )
+
+    result = asyncio.run(shop.request_card(ShopHost("lazada.sg"), Cents(800)))
+    assert result["status"] == "card_issued_display_failed"
+    assert result["shop"] == "lazada.sg"
+    assert result["card_amount_sgd"] == "8.00"
+    assert len(issuer.issued_cards) == 1
+
+    # Card secrets stay out of the MCP tool response and out of the audit log.
+    serialized = json.dumps(result)
+    assert issuer.issued_cards[0].card_opaque_id not in serialized
+    assert "DEMO MOCK CARD" not in serialized
+
+    saved_files = list((tmp_path / "cards").glob("card-*.html"))
+    assert len(saved_files) == 1
+    assert "DEMO MOCK CARD" in saved_files[0].read_text(encoding="utf-8")
+
+    audit = AuditLog.in_state_dir(tmp_path)
+    assert isinstance(audit.verify(), AuditValid)
+    assert [e.kind for e in audit.read_entries()] == [
+        "mandate_created",
+        "card_requested",
+        "card_request_confirmed",
+        "payment_signed",
+        "card_issued",
+        "card_display_failed",
+    ]

@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+from playwright.async_api import Error as PlaywrightError
 
 from mandate_gateway.audit import AuditLog
 from mandate_gateway.browser import BrowserSession
@@ -260,8 +263,10 @@ class Shop:
                     "reason": "unreconciled_payment_used",
                     "message": (
                         f"Earlier payment authorization {payment.nonce} from agent wallet {agent_wallet} "
-                        "settled on-chain without a recorded card. Human review is required before "
-                        "issuing another card."
+                        "settled on-chain without a recorded card. Inspect with "
+                        "'mandate-gateway payment pending' and resolve with "
+                        f"'mandate-gateway payment resolve {payment.nonce} --reason <note>' "
+                        "after verifying on Fuji."
                     ),
                 }
             if now > payment.valid_before:
@@ -422,8 +427,47 @@ class Shop:
             total=total,
             now=self._clock(),
         )
-        await self._browser.show_card(issued.card_html)
+        try:
+            await self._browser.show_card(issued.card_html)
+        except (PlaywrightError, OSError, RuntimeError) as exc:
+            fallback_path = self._save_fallback_card_html(issued)
+            self._audit.append(
+                "card_display_failed",
+                agent_wallet=record.terms.agent_wallet,
+                merchant=merchant_label,
+                card_opaque_id=issued.card_opaque_id,
+                settlement_tx=issued.settlement_tx,
+                error=str(exc),
+                fallback_saved=fallback_path is not None,
+            )
+            return {
+                "status": "card_issued_display_failed",
+                "total_sgd": format_sgd(total),
+                "card_amount_sgd": format_sgd(card_amount),
+                "settlement_tx": issued.settlement_tx,
+                "message": (
+                    "The one-time card was issued, but opening it in the browser failed. "
+                    + (
+                        "Open the latest HTML file in ~/.mandate-gateway/cards/ directly in your "
+                        "browser to view the card, then delete the file after use."
+                        if fallback_path is not None
+                        else "Check the gateway stderr logs; the card HTML could not be saved locally."
+                    )
+                ),
+            }
         return issued
+
+    def _save_fallback_card_html(self, issued: IssuedCard) -> Path | None:
+        try:
+            cards_dir = self._state_dir / "cards"
+            cards_dir.mkdir(parents=True, exist_ok=True)
+            safe_id = hashlib.sha256(issued.card_opaque_id.encode("utf-8")).hexdigest()[:16]
+            card_path = cards_dir / f"card-{safe_id}.html"
+            card_path.write_text(issued.card_html, encoding="utf-8")
+            return card_path
+        except OSError:
+            logger.exception("Could not save fallback card HTML")
+            return None
 
     async def _authorize_and_issue(
         self,

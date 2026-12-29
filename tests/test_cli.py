@@ -21,9 +21,13 @@ class _FakeFuji:
     """XSGD ledger keyed by address, mirroring transfer and sweep semantics."""
 
     balances: ClassVar[dict[str, int]] = {}
+    used_nonces: ClassVar[set[str]] = set()
 
     def xsgd_balance(self, address: str) -> Cents:
         return Cents(self.balances.get(address, 0))
+
+    def authorization_used(self, agent: str, nonce: str) -> bool:
+        return nonce in self.used_nonces
 
     def transfer_xsgd(self, treasury_private_key: str, to_address: str, amount: Cents) -> str:
         treasury = Account.from_key(treasury_private_key).address
@@ -54,6 +58,7 @@ def treasury(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> LocalAccount:
     monkeypatch.setattr(cli, "load_dotenv", lambda: None)
     monkeypatch.setattr(cli, "FujiClient", _FakeFuji)
     _FakeFuji.balances = {account.address: 1000}
+    _FakeFuji.used_nonces = set()
     return account
 
 
@@ -242,9 +247,14 @@ def test_unknown_fuji_tx_stops_funding_without_manual_advice(
 
 @pytest.mark.parametrize("cmd", [[*CREATE, "--replace"], ["mandate", "revoke"]])
 def test_unknown_fuji_tx_stops_further_sweeps_and_funding(
-    treasury: LocalAccount, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], cmd: list[str]
+    tmp_path: Path,
+    treasury: LocalAccount,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    cmd: list[str],
 ) -> None:
     assert cli.main(CREATE) == 0 and cli.main([*CREATE, "--replace"]) == 0
+    before_count = len(list_mandates(tmp_path))
     capsys.readouterr()
     sweeps = 0
 
@@ -260,8 +270,55 @@ def test_unknown_fuji_tx_stops_further_sweeps_and_funding(
     assert cli.main(cmd) == 1
     out, err = capsys.readouterr()
     assert sweeps == 1
+    assert len(list_mandates(tmp_path)) == before_count
     assert "0xbad5weep" in err and "check" in err.lower() and "before retrying" in err.lower()
     assert "re-run" not in out.lower()
+
+
+def test_payment_pending_and_resolve_unblocks_settled_payment_while_guarding_live_unexpired(
+    tmp_path: Path,
+    treasury: LocalAccount,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setenv("MANDATE_GATEWAY_MODE", "live")
+    assert cli.main(CREATE) == 0
+    wallet = list_mandates(tmp_path)[0].terms.agent_wallet
+    nonce = "0x" + "cc" * 32
+    store = GatewayStore(tmp_path)
+    store.record_payment_signed(
+        agent_wallet=wallet,
+        merchant="lazada.sg",
+        nonce=nonce,
+        valid_before=4_000_000_000,
+        card_amount=Cents(800),
+        now=1_700_000_000,
+    )
+    store.record_payment_unknown(
+        agent_wallet=wallet,
+        nonce=nonce,
+        valid_before=4_000_000_000,
+        error="timeout",
+        now=1_700_000_001,
+    )
+    capsys.readouterr()
+
+    assert cli.main(["payment", "pending"]) == 0
+    pending = json.loads(capsys.readouterr().out)
+    assert len(pending) == 1
+    assert pending[0]["nonce"] == nonce
+    assert pending[0]["onchain_authorization_used"] is False
+
+    # Cannot clear an unexpired, unused live authorization because StraitsX could still settle it.
+    assert cli.main(["payment", "resolve", nonce, "--reason", "premature"]) == 1
+    assert "still valid" in capsys.readouterr().err
+
+    # Once confirmed settled on-chain, operator resolution clears it cleanly.
+    _FakeFuji.used_nonces.add(nonce)
+    assert cli.main(["payment", "resolve", nonce, "--reason", "verified on snowtrace"]) == 0
+    assert "Resolved payment" in capsys.readouterr().out
+    assert store.unsettled_payments(wallet) == []
+    assert cli.main(["audit", "verify"]) == 0
 
 
 def test_mandate_recover_sweeps_stranded_xsgd_even_after_database_is_deleted(

@@ -575,6 +575,22 @@ class GatewayStore:
         except sqlite3.DatabaseError as exc:
             raise StoreError(f"Cannot record issued card for {nonce}: {exc}") from exc
 
+    def get_payment(self, nonce: str) -> PaymentRecord | None:
+        conn = self._open_readonly()
+        if conn is None:
+            return None
+        try:
+            with closing(conn):
+                if not _table_exists(conn, "payments"):
+                    return None
+                row = conn.execute(
+                    "SELECT * FROM payments WHERE nonce = ?",
+                    (nonce,),
+                ).fetchone()
+                return None if row is None else _row_to_payment(row)
+        except sqlite3.DatabaseError as exc:
+            raise StoreError(f"Cannot read payment {nonce} from {self._path}: {exc}") from exc
+
     def record_payment_cleared(
         self,
         *,
@@ -585,14 +601,20 @@ class GatewayStore:
     ) -> AuditEntry:
         try:
             with closing(self._open()) as conn, write_tx(conn):
-                conn.execute(
+                cursor = conn.execute(
                     """
                     UPDATE payments
                     SET status = 'cleared', error = ?, updated_at = ?
-                    WHERE nonce = ? AND lower(agent_wallet) = lower(?)
+                    WHERE nonce = ?
+                      AND lower(agent_wallet) = lower(?)
+                      AND status IN ('signed', 'unknown')
                     """,
                     (reason, now, nonce, agent_wallet),
                 )
+                if cursor.rowcount == 0:
+                    raise StoreError(
+                        f"Payment {nonce} for {agent_wallet} is not unsettled or does not exist"
+                    )
                 return append_audit_tx(
                     conn,
                     "payment_cleared",
@@ -606,7 +628,7 @@ class GatewayStore:
         except sqlite3.DatabaseError as exc:
             raise StoreError(f"Cannot clear payment {nonce}: {exc}") from exc
 
-    def unsettled_payments(self, agent_wallet: str) -> list[PaymentRecord]:
+    def unsettled_payments(self, agent_wallet: str | None = None) -> list[PaymentRecord]:
         conn = self._open_readonly()
         if conn is None:
             return []
@@ -614,15 +636,24 @@ class GatewayStore:
             with closing(conn):
                 if not _table_exists(conn, "payments"):
                     return []
-                rows = conn.execute(
-                    """
-                    SELECT * FROM payments
-                    WHERE lower(agent_wallet) = lower(?)
-                      AND status IN ('signed', 'unknown')
-                    ORDER BY created_at ASC, nonce ASC
-                    """,
-                    (agent_wallet,),
-                ).fetchall()
+                if agent_wallet is None:
+                    rows = conn.execute(
+                        """
+                        SELECT * FROM payments
+                        WHERE status IN ('signed', 'unknown')
+                        ORDER BY created_at ASC, nonce ASC
+                        """
+                    ).fetchall()
+                else:
+                    rows = conn.execute(
+                        """
+                        SELECT * FROM payments
+                        WHERE lower(agent_wallet) = lower(?)
+                          AND status IN ('signed', 'unknown')
+                        ORDER BY created_at ASC, nonce ASC
+                        """,
+                        (agent_wallet,),
+                    ).fetchall()
                 return [_row_to_payment(row) for row in rows]
         except sqlite3.DatabaseError as exc:
             raise StoreError(f"Cannot read unsettled payments from {self._path}: {exc}") from exc
